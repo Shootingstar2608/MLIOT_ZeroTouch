@@ -1,0 +1,9 @@
+# Replace @TEAM_LEAD_HANDLE with the actual team lead's GitHub handle.
+# Then rename this file to CODEOWNERS and enable required code-owner reviews.
+# The owner must have the appropriate repository access.
+#
+# Keep the lead as the sole owner here if B-E's PRs require the lead's review.
+# Listing module author + lead on the same pattern permits either eligible
+# owner to satisfy code-owner review; it does not require both approvals.
+# PRs authored by the lead still need a different reviewer under team rules.
+* @TEAM_LEAD_HANDLE

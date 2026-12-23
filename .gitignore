@@ -1,0 +1,73 @@
+# Team credentials and local environment configuration
+api-keys*.json
+.env
+.env.*
+!.env.example
+!.env.team.example
+*.pem
+*.key
+
+# Python environments and generated caches
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+*.egg-info/
+.coverage
+htmlcov/
+
+# Official task payloads are received separately from the original kit.
+# Keep the runner/configuration and team_agent source available for review.
+/kit/tasks/
+/vnptai-track2-kit-public-100.zip
+/vnptai-track2-kit-public-100*.zip
+
+# Runtime jobs, private trajectories and submission artifacts
+jobs/
+batch_*.zip
+/artifacts/
+/kit/artifacts/
+.track2-env-*.json
+
+# Team documents are edited locally and shared separately
+/docs/
+.DS_Store
+
+# Packaging output and coverage data
+build/
+dist/
+.eggs/
+*.whl
+.coverage.*
+coverage.xml
+
+# Local editor / automation state
+.idea/
+.vscode/
+.github/modernize/.runtime/
+.agents/
+.codex/
+.aws/
+*.swp
+*.swo
+*~
+Thumbs.db
+
+# Alternative local environments and notebook checkpoints
+env/
+.tox/
+.nox/
+.ipynb_checkpoints/
+
+# Local logs, model traces and credentials
+*.log
+credentials*.json
+secrets*.json
+*.p12
+*.pfx
+
+# Original BTC download; obtain separately, as with the task archive
+/VNPT-AI-Hackathon-2026_LLM-API-Integration*.pdf
