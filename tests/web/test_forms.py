@@ -1,0 +1,191 @@
+"""Offline behavior tests for kit/team_agent/web/forms.py."""
+from __future__ import annotations
+
+import urllib.parse
+
+from team_agent.web.forms import submit_form
+
+
+async def test_submit_form_base_href_csrf_readonly_fieldset_legend_select_checkbox_radio(make_ctx):
+    source_html = (
+        '<html><head><base href="/crm/v2/"></head><body>'
+        '<form id="order-form" action="orders/save" method="post">'
+        '<input type="hidden" name="_csrf" value="csrf-secret-99">'
+        '<input type="text" name="order_code" value="ORD-42" readonly>'
+        '<input type="text" name="disabled_direct" value="nope" disabled>'
+        '<fieldset disabled>'
+        '  <legend><input type="text" name="legend_first" value="keep-me"></legend>'
+        '  <legend><input type="text" name="legend_second" value="drop-me"></legend>'
+        '  <input type="text" name="inside_disabled_fs" value="drop-me">'
+        '</fieldset>'
+        '<input type="checkbox" name="agree" checked>'
+        '<input type="checkbox" name="newsletter" value="yes">'
+        '<input type="radio" name="priority" value="low">'
+        '<input type="radio" name="priority" value="high" checked>'
+        '<select name="region">'
+        '  <optgroup label="Off" disabled><option value="off">Off</option></optgroup>'
+        '  <option value="hn">Hà Nội</option>'
+        '  <option value="hcm">TP.HCM</option>'
+        '</select>'
+        '<select name="tags" multiple>'
+        '  <option value="vip" selected>VIP</option>'
+        '  <option value="urgent" selected>Urgent</option>'
+        '  <option value="other">Other</option>'
+        '</select>'
+        '<textarea name="note">Ghi chú mặc định</textarea>'
+        '<input type="text" name="customer" required>'
+        '<button type="submit" name="action_btn" value="save">Lưu</button>'
+        '<button type="submit" name="action_btn" value="draft" formaction="orders/draft">Lưu nháp</button>'
+        '</form></body></html>'
+    ).encode("utf-8")
+
+    captured: list[dict] = []
+
+    def handler(req):
+        if req["method"] == "GET":
+            return 200, [("Content-Type", "text/html; charset=utf-8")], source_html
+        captured.append(req)
+        return 200, [("Content-Type", "text/html; charset=utf-8")], b"<title>Saved?</title><p>Order draft queued</p>"
+
+    ctx = make_ctx(handler)
+    res = await submit_form(
+        ctx,
+        "http://crm.local/start",
+        {"customer": "Nguyễn A", "newsletter": True},
+        form_id="order-form",
+        submitter="draft",
+        allowed_hosts=["crm.local"],
+    )
+    assert res["ok"] is True
+    assert res["submitted_url"] == "http://crm.local/crm/v2/orders/draft"
+    assert res["method"] == "POST"
+    assert res["status"] == 200
+    # Must NOT claim business success merely from HTTP 200
+    assert res["outcome_observed"] == "response_received_unverified"
+    assert "Order draft queued" in res["observed_summary"]
+
+    assert len(captured) == 1
+    sent_pairs = urllib.parse.parse_qsl(captured[0]["body"].decode("utf-8"), keep_blank_values=True)
+    sent_dict = dict(sent_pairs)
+    assert sent_dict["_csrf"] == "csrf-secret-99"
+    assert sent_dict["order_code"] == "ORD-42"
+    assert sent_dict["legend_first"] == "keep-me"
+    assert "legend_second" not in sent_dict
+    assert "disabled_direct" not in sent_dict
+    assert "inside_disabled_fs" not in sent_dict
+    assert sent_dict["agree"] == "on"
+    assert sent_dict["newsletter"] == "yes"
+    assert sent_dict["priority"] == "high"
+    assert sent_dict["region"] == "hn"
+    assert [v for k, v in sent_pairs if k == "tags"] == ["vip", "urgent"]
+    assert sent_dict["note"] == "Ghi chú mặc định"
+    assert sent_dict["customer"] == "Nguyễn A"
+    assert sent_dict["action_btn"] == "draft"
+    assert captured[0]["headers"].get("Referer") == "http://crm.local/start"
+
+
+async def test_submit_form_blocks_when_required_field_missing(make_ctx):
+    html = (
+        '<form action="/create" method="post">'
+        '<input name="email" required>'
+        '<button type="submit">Create</button></form>'
+    ).encode("utf-8")
+
+    post_calls = []
+
+    def handler(req):
+        if req["method"] == "GET":
+            return 200, [("Content-Type", "text/html; charset=utf-8")], html
+        post_calls.append(req)
+        return 200, [("Content-Type", "text/plain")], b"should not run"
+
+    ctx = make_ctx(handler)
+    res = await submit_form(ctx, "http://shop.local/new", {}, allowed_hosts=["shop.local"])
+    assert res["ok"] is False
+    assert res["error"]["code"] == "WEB_MISSING_REQUIRED_FIELDS"
+    assert res["missing_fields"] == ["email"]
+    assert post_calls == []
+
+
+async def test_submit_form_multipart_escapes_utf8_filename_and_reports_validation_errors(make_ctx):
+    html = (
+        '<form action="/upload" method="post" enctype="multipart/form-data">'
+        '<input type="hidden" name="token" value="t1">'
+        '<input type="file" name="attachment" required>'
+        '<input type="checkbox" name="notify" checked>'
+        '<button type="submit">Upload</button></form>'
+    ).encode("utf-8")
+
+    captured: list[dict] = []
+
+    def handler(req):
+        if req["method"] == "GET":
+            return 200, [("Content-Type", "text/html; charset=utf-8")], html
+        captured.append(req)
+        err_html = (
+            '<html><body><div role="alert">Invalid attachment type</div>'
+            '<input name="attachment" aria-invalid="true"></body></html>'
+        ).encode("utf-8")
+        return 200, [("Content-Type", "text/html; charset=utf-8")], err_html
+
+    ctx = make_ctx(handler)
+    res = await submit_form(
+        ctx,
+        "http://files.local/form",
+        {
+            "attachment": {
+                "filename": 'báo "cáo"\r\n2026.txt',
+                "content": "Nội dung UTF-8",
+                "content_type": "text/plain",
+            },
+            "notify": False,
+        },
+        allowed_hosts=["files.local"],
+    )
+    assert res["ok"] is True
+    assert res["outcome_observed"] == "validation_errors_detected"
+    assert res["invalid_fields"] == ["attachment"]
+    assert res["alerts"] == ["Invalid attachment type"]
+
+    req = captured[0]
+    assert req["headers"]["Content-Type"].startswith("multipart/form-data; boundary=")
+    body_text = req["body"].decode("utf-8")
+    assert 'name="token"\r\n\r\nt1' in body_text
+    assert 'filename="báo %22cáo%22%0D%0A2026.txt"' in body_text
+    assert "Nội dung UTF-8" in body_text
+    assert 'name="notify"' not in body_text
+
+
+async def test_submit_form_get_method_and_action_contains_and_redirect_observed(make_ctx):
+    html = (
+        '<form action="/other" method="post"><input name="x"></form>'
+        '<form action="/search" method="get">'
+        '<input type="hidden" name="scope" value="orders">'
+        '<input name="q" value="default">'
+        '<button type="submit">Go</button></form>'
+    ).encode("utf-8")
+
+    def handler(req):
+        if req["target"] == "/page":
+            return 200, [("Content-Type", "text/html; charset=utf-8")], html
+        if req["target"] == "/search?scope=orders&q=DH01":
+            return 302, [("Location", "/results/DH01")], b""
+        if req["target"] == "/results/DH01":
+            return 200, [("Content-Type", "text/html; charset=utf-8")], b"<title>Result</title><p>Found DH01</p>"
+        raise AssertionError(req)
+
+    ctx = make_ctx(handler)
+    res = await submit_form(
+        ctx,
+        "http://shop.local/page",
+        {"q": "DH01"},
+        action_contains="/search",
+        allowed_hosts=["shop.local"],
+    )
+    assert res["ok"] is True
+    assert res["method"] == "GET"
+    assert res["submitted_url"] == "http://shop.local/search?scope=orders&q=DH01"
+    assert res["final_url"] == "http://shop.local/results/DH01"
+    assert res["outcome_observed"] == "redirected_response"
+    assert "Found DH01" in res["observed_summary"]
+
