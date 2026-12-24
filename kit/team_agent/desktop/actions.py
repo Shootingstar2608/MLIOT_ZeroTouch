@@ -210,7 +210,7 @@ async def verify_saved_state(
         vision_res = await ctx.vision(images, prompt)
         verification_text = (vision_res.text or "").strip()
         upper = verification_text.upper()
-        save_confirmed = upper.startswith("YES") or expected_text.lower() in verification_text.lower()
+        save_confirmed = upper.startswith("YES")
 
     return {
         "ok": True,
@@ -315,8 +315,7 @@ async def perform_action(
                 "details": dict(normalized_action),
                 "raw_stdout": exec_res.stdout.strip(),
             }
-        upper = verification_text.upper()
-        save_confirmed = upper.startswith("YES")
+        save_confirmed = bool(verify_res.get("save_confirmed", False))
         images = list(verify_res.get("images", []))
         verification_text = str(verify_res.get("verification_text", ""))
 
