@@ -41,13 +41,14 @@ def build_tools(ctx: ToolContext) -> list[ToolSpec]:
         display = str(args.get("display", ":99"))
         action_url = str(args.get("action_url", "http://gui.local:8000/action"))
         token_env = str(args.get("token_env", "GUI_HTTP_TOKEN"))
-
+        gui_url = str(args.get("gui_url", "http://gui.local:8000/screenshot"))
         res = await perform_action(
             ctx,
             backend=backend,
             action=action,
             display=display,
             action_url=action_url,
+            gui_url=gui_url,
             token_env=token_env,
         )
         if not res.get("ok"):
@@ -57,8 +58,9 @@ def build_tools(ctx: ToolContext) -> list[ToolSpec]:
                 retryable=bool(res.get("retryable", False)),
             )
 
-        data = {k: v for k, v in res.items() if k != "ok"}
-        return ToolResult(ok=True, data=data)
+        images = list(res.get("images", []))
+        data = {k: v for k, v in res.items() if k not in {"ok", "images"}}
+        return ToolResult(ok=True, data=data, images=images)
 
     return [
         ToolSpec(
@@ -151,10 +153,16 @@ def build_tools(ctx: ToolContext) -> list[ToolSpec]:
                     },
                     "display": {"type": "string"},
                     "action_url": {"type": "string"},
+                    "gui_url": {"type": "string"},
                     "token_env": {"type": "string"},
                 },
                 "required": ["backend", "action"],
                 "additionalProperties": False,
+                "verify_after": {"type": "boolean"},
+                "expected_text": {"type": "string"},
+                "wait_after_sec": {"type": "number", "minimum": 0},
             },
+            handler=_handle_perform_action,
+            timeout_sec=30.0,
         ),
     ]

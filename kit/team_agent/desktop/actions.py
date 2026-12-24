@@ -6,7 +6,7 @@ import shlex
 from typing import Any
 
 from ..contracts import ToolContext
-from .screenshots import map_coordinates
+from .screenshots import map_coordinates, capture_screen
 
 SUPPORTED_ACTIONS = {"click", "double_click", "right_click", "drag", "type", "key", "scroll", "wait"}
 SUPPORTED_BACKENDS = {"x11", "gui_http"}
@@ -141,6 +141,70 @@ def _build_gui_http_action_command(payload: dict[str, Any], action_url: str, tok
     )
     return f"python3 -c {shlex.quote(script)}"
 
+async def verify_saved_state(
+    ctx: ToolContext,
+    backend: str,
+    *,
+    expected_text: str | None = None,
+    wait_sec: float = 0.5,
+    display: str = ":99",
+    gui_url: str = "http://gui.local:8000/screenshot",
+    token_env: str = "GUI_HTTP_TOKEN",
+) -> dict[str, Any]:
+    """Wait briefly, capture screen, and optionally verify saved state via vision."""
+    if ctx.remaining_seconds() <= 0:
+        return {
+            "ok": False,
+            "save_confirmed": False,
+            "error_code": "budget_exhausted",
+            "message": "Not enough time to verify saved state.",
+            "retryable": False,
+        }
+
+    if wait_sec > 0:
+        await ctx.exec(
+            f"python3 -c {shlex.quote(f'import time; time.sleep({float(wait_sec)})')}",
+            timeout_sec=min(10.0, max(1.0, ctx.remaining_seconds())),
+        )
+
+    shot = await capture_screen(
+        ctx,
+        backend=backend,
+        display=display,
+        gui_url=gui_url,
+        token_env=token_env,
+    )
+    if not shot.get("ok"):
+        return {
+            "ok": False,
+            "save_confirmed": False,
+            "error_code": shot.get("error_code", "verify_capture_failed"),
+            "message": f"Post-action screenshot failed: {shot.get('message', '')}",
+            "retryable": True,
+        }
+
+    images = list(shot.get("images", []))
+    verification_text = ""
+    save_confirmed = False
+    if expected_text and images:
+        prompt = (
+            f"Inspect this screenshot carefully. Does it clearly show that the "
+            f"change was saved or contain '{expected_text}'? "
+            f"Answer starting with YES or NO and briefly explain."
+        )
+        vision_res = await ctx.vision(images, prompt)
+        verification_text = (vision_res.text or "").strip()
+        upper = verification_text.upper()
+        save_confirmed = upper.startswith("YES") or expected_text.lower() in verification_text.lower()
+
+    return {
+        "ok": True,
+        "save_confirmed": save_confirmed,
+        "verification_text": verification_text,
+        "images": images,
+        "width": shot.get("width"),
+        "height": shot.get("height"),
+    }
 
 async def perform_action(
     ctx: ToolContext,
@@ -161,8 +225,13 @@ async def perform_action(
             "retryable": False,
         }
 
+    action_copy = dict(action)
+    verify_after = bool(action_copy.pop("verify_after", False))
+    expected_text = action_copy.pop("expected_text", None)
+    wait_after_sec = float(action_copy.pop("wait_after_sec", 0.5))
+
     try:
-        normalized_action, coords_mapped = _normalize_action_coordinates(action)
+        normalized_action, coords_mapped = _normalize_action_coordinates(action_copy)
     except (ValueError, TypeError) as exc:
         return {
             "ok": False,
@@ -207,13 +276,43 @@ async def perform_action(
         }
 
     save_confirmed = bool(normalized_action.get("save_confirmed", False))
+    images: list[Any] = []
+    verification_text = ""
+
+    if verify_after:
+        verify_res = await verify_saved_state(
+            ctx,
+            backend=backend,
+            expected_text=expected_text,
+            wait_sec=wait_after_sec,
+            display=display,
+            gui_url=gui_url,
+            token_env=token_env,
+        )
+        if not verify_res.get("ok"):
+            return {
+                "ok": True,
+                "backend": backend,
+                "action": act,
+                "coords_mapped": coords_mapped,
+                "save_confirmed": False,
+                "state_note": f"Action ran, but verification failed: {verify_res.get('message', '')}",
+                "details": dict(normalized_action),
+                "raw_stdout": exec_res.stdout.strip(),
+            }
+        save_confirmed = bool(verify_res.get("save_confirmed", False))
+        images = list(verify_res.get("images", []))
+        verification_text = str(verify_res.get("verification_text", ""))
+
     return {
-        "ok": True,
-        "backend": backend,
-        "action": act,
-        "coords_mapped": coords_mapped,
-        "save_confirmed": save_confirmed,
-        "state_note": ("Saved." if save_confirmed else "Unsaved; check screen and save."),
-        "details": dict(normalized_action),
-        "raw_stdout": exec_res.stdout.strip(),
-    }
+            "ok": True,
+            "backend": backend,
+            "action": act,
+            "coords_mapped": coords_mapped,
+            "save_confirmed": save_confirmed,
+            "verification_text": verification_text,
+            "state_note": ("Saved and verified." if save_confirmed else "Unsaved; check screen and save."),
+            "details": dict(normalized_action),
+            "images": images,
+            "raw_stdout": exec_res.stdout.strip(),
+        }
