@@ -48,15 +48,17 @@ def build_tools(ctx: ToolContext) -> list[ToolSpec]:
             "doc_read_image",
             "Read a scan, photo, form or receipt in the task using vision. Keeps ticks, "
             "crossed-out text and stamps, and lists unclear fields in uncertain_fields: treat "
-            "those as unknown. Handwriting can be misread without being listed there: re-read "
-            "important handwritten numbers, names and dates with crop=[left, top, right, "
-            "bottom] in original pixels (see image.original_width/height) and compare.",
+            "those as unknown. Handwriting can be misread without being listed there: set "
+            "verify=true for handwriting. It costs a second, enlarged reading and lists every "
+            "disagreement in uncertain_fields; settle those with crop=[left, top, right, "
+            "bottom] in original pixels (see image.original_width/height).",
             {"type": "object", "properties": {
                 "path": _PATH,
                 "prompt": {"type": "string", "minLength": 1, "maxLength": 2000,
                            "description": "What to read, e.g. the fields needed"},
                 "crop": {"type": "array", "items": {"type": "integer", "minimum": 0},
-                         "minItems": 4, "maxItems": 4}},
+                         "minItems": 4, "maxItems": 4},
+                "verify": {"type": "boolean"}},
              "required": ["path", "prompt"], "additionalProperties": False},
-            image, timeout_sec=100.0),
+            image, timeout_sec=190.0),
     ]

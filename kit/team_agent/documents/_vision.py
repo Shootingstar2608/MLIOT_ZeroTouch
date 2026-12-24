@@ -2,6 +2,9 @@
 from __future__ import annotations
 
 import json
+import re
+import unicodedata
+from difflib import SequenceMatcher
 from typing import Any
 
 from ..contracts import ImageInput, ImageResult, ModelProtocolError, ToolContext
@@ -58,3 +61,30 @@ def fit(text: str, budget: int) -> tuple[str, bool]:
         middle = (low + high + 1) // 2
         low, high = (middle, high) if json_size(text[:middle]) <= budget else (low, middle - 1)
     return text[:low], True
+
+
+def _words(text: str) -> tuple[list[str], list[str]]:
+    """Words as written, and the same words normalized for comparison."""
+    text = unicodedata.normalize("NFC", text)
+    text = re.sub(r"[☑✔✅]", "✓", re.sub(r"[☒✘❌]", "✗", text))
+    # Our own notation is not document content; readings use it inconsistently.
+    text = re.sub(r"\[trống\]|\[(?:dấu|chữ ký)\s*:", " ", text)
+    shown = re.findall(r"[✓✗]|\w+(?:[.,:/-]\w+)*", text)
+    return shown, [re.sub(r"(?<=\d)[.,](?=\d{3}(?!\d))", "", word).lower() for word in shown]
+
+
+def differences(first: str, second: str, limit: int = 15) -> list[str]:
+    """Describe where two readings of one image disagree, ignoring layout and case."""
+    (shown_a, key_a), (shown_b, key_b) = _words(first), _words(second)
+    found = []
+    for tag, a0, a1, b0, b1 in SequenceMatcher(None, key_a, key_b, autojunk=False).get_opcodes():
+        if tag == "equal":
+            continue
+        # Neighbouring words tell the agent which field is meant.
+        before, after = " ".join(shown_b[max(0, b0 - 4):b0]), " ".join(shown_b[b1:b1 + 2])
+        one = " ".join(shown_a[a0:a1])[:80] or "(không có)"
+        two = " ".join(shown_b[b0:b1])[:80] or "(không có)"
+        found.append(f"Hai lần đọc khác nhau: {before} «{one}» / «{two}» {after}".strip())
+    if len(found) > limit:
+        found[limit:] = [f"Còn {len(found) - limit} chỗ khác nhau nữa; đọc lại từng vùng bằng crop"]
+    return found

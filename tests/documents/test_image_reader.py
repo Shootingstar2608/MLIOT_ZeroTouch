@@ -5,6 +5,7 @@ import pytest
 
 from team_agent.contracts import ImageResult, ModelProtocolError
 from team_agent.documents._runtime import DocumentError
+from team_agent.documents._vision import differences
 from team_agent.documents.image_reader import read_image
 
 from .builders import pdf, png, text_page
@@ -100,3 +101,40 @@ async def test_rotated_photo_oversize_and_multiframe(task):
     frame.save(out, "TIFF", save_all=True, append_images=[frame])
     result = await read_image(task, task.add("fax.tif", out.getvalue()), "Đọc")
     assert "2 khung" in result["uncertain_fields"][0]
+
+
+def test_differences_name_the_field_and_ignore_layout():
+    first = "Địa chỉ: số 14 đường Thành Công\nSố tiền: 250.000 đ\nGiám đốc: [trống]"
+    second = "địa chỉ | số 12 đường Thành Công | Số tiền: 2.550.000 đ | Giám đốc"
+    found = differences(first, second)
+    assert len(found) == 2
+    assert "«14» / «12»" in found[0] and "Địa chỉ số".lower() in found[0].lower()
+    assert "«250.000» / «2.550.000»" in found[1]
+    assert not differences("Tổng: 1.970.000 ☑", "tổng 1970000 ✓")
+    assert differences("Đã nộp ✓", "Đã nộp ✗") and differences("Kèm 02", "Kèm 2")
+    assert len(differences(" ".join(f"a{i} x" for i in range(40)), "x " * 40)) == 16
+
+
+@needs_pil
+async def test_verify_enlarges_and_reports_silent_misreadings(task):
+    task.replies = [ImageResult("Địa chỉ: số 14 phố A", ["ngày"]), ImageResult("Địa chỉ: số 12 phố A")]
+    result = await read_image(task, task.add("a.png", png(1000, 680)), "Đọc", verify=True)
+    assert [c[0][0].width for c in task.vision_calls] == [1000, 1900]
+    assert result["verified"] and result["text"] == "Địa chỉ: số 12 phố A"
+    assert result["uncertain_fields"][0] == "ngày" and "«14» / «12»" in result["uncertain_fields"][1]
+    assert result["image"]["sent_width"] == 1900
+
+
+@needs_pil
+async def test_failed_verification_keeps_the_first_reading(task):
+    small, large = task.add("a.png", png(1000, 680)), task.add("b.png", png(1900, 20))
+    task.replies = [ImageResult("Số 1"), ModelProtocolError("truncated"),
+                    ImageResult("Số 1"), ImageResult("  "), ImageResult("Số 1"), ImageResult("Số 1")]
+    for path in (small, small, large):
+        result = await read_image(task, path, "Đọc", verify=True)
+        assert result["text"] == "Số 1" and not result["verified"]
+        assert "Chưa kiểm tra lại được" in result["uncertain_fields"][-1]
+    task.remaining = 60.0
+    calls = len(task.vision_calls)
+    assert not (await read_image(task, small, "Đọc", verify=True))["verified"]
+    assert len(task.vision_calls) == calls + 1

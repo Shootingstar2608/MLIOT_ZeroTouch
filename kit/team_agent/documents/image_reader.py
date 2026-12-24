@@ -1,13 +1,15 @@
 """Owner B: Read a runtime image via ctx.vision and preserve uncertain fields."""
 from __future__ import annotations
 
-from ..contracts import ToolContext
+from ..contracts import ImageResult, ToolContext
 from ._runtime import DocumentError, check_path, run_script
-from ._vision import MAX_TEXT_CHARS, fit, image_input, transcribe
+from ._vision import MAX_TEXT_CHARS, differences, fit, image_input, transcribe
 
 # About 1 token per 1,024 pixels: a full A4 page at this size is ~2,500 tokens.
 MAX_SIDE = 1900
 MIN_CROP_SIDE = 1000
+# The second reading needs one model call (45 s) plus image preparation.
+VERIFY_MIN_REMAINING_SEC = 75
 
 _LOAD = r'''
 def main(args):
@@ -21,6 +23,7 @@ def main(args):
     # Plain PNG/JPEG of a reasonable size needs no extra library. EXIF may
     # carry a rotation, which must be applied before coordinates make sense.
     if (mime and not crop and max(width, height) <= limit and len(raw) <= 4000000
+            and max(width, height) >= args["min_side"]
             and b"Exif\x00\x00" not in raw[:65536]):
         return packed(raw, original_width=width, original_height=height, frames=1)
     need("PIL", "pillow>=9,<14")
@@ -49,8 +52,8 @@ def main(args):
     scale = 1.0
     if side > limit:
         scale = float(limit) / side
-    elif crop and side < args["min_crop_side"]:
-        scale = min(3.0, float(args["min_crop_side"]) / side)
+    elif side < args["min_side"]:
+        scale = min(3.0, float(args["min_side"]) / side)
     if scale != 1.0:
         image = image.resize((max(1, round(image.size[0] * scale)),
                               max(1, round(image.size[1] * scale))), Image.LANCZOS)
@@ -66,10 +69,12 @@ def main(args):
 
 
 async def read_image(ctx: ToolContext, path: str, prompt: str, *,
-                     crop: list[int] | None = None) -> dict:
+                     crop: list[int] | None = None, verify: bool = False) -> dict:
     """Read a runtime image via ctx.vision and preserve uncertain fields.
 
     ``crop`` is ``[left, top, right, bottom]`` in original (upright) pixels.
+    ``verify`` reads an enlarged copy as well and reports every disagreement;
+    the returned text is then the enlarged reading.
     """
     path = check_path(path)
     if not isinstance(prompt, str) or not prompt.strip():
@@ -78,11 +83,37 @@ async def read_image(ctx: ToolContext, path: str, prompt: str, *,
             len(crop) != 4 or any(type(v) is not int or v < 0 for v in crop)
             or crop[0] >= crop[2] or crop[1] >= crop[3]):
         raise DocumentError("INVALID_CROP", "Use [left, top, right, bottom] in pixels")
-    data = await run_script(ctx, _LOAD, {
-        "path": path, "crop": crop, "max_side": MAX_SIDE,
-        "min_crop_side": MIN_CROP_SIDE}, timeout_sec=45)
+    prompt = prompt.strip()
+
+    async def load(min_side: int) -> dict:
+        return await run_script(ctx, _LOAD, {
+            "path": path, "crop": crop, "max_side": MAX_SIDE, "min_side": min_side},
+            timeout_sec=45)
+
+    data = await load(MIN_CROP_SIDE if crop else 0)
     image = image_input(data)
-    result = await transcribe(ctx, image, prompt.strip())
+    result = await transcribe(ctx, image, prompt)
+    verified = False
+    if verify:
+        first = result
+        try:
+            if ctx.remaining_seconds() < VERIFY_MIN_REMAINING_SEC:
+                raise DocumentError("NO_TIME", "không đủ thời gian")
+            larger = image_input(await load(MAX_SIDE))
+            if larger.width <= image.width:
+                raise DocumentError("NOT_ENLARGED", "ảnh đã ở cỡ tối đa, hãy dùng crop")
+            second = await transcribe(ctx, larger, prompt)
+            if not second.text.strip():
+                raise DocumentError("VISION_INVALID", "lần đọc thứ hai trống")
+        except DocumentError as exc:
+            # Keep the first reading: failing to verify must not lose it.
+            result = ImageResult(first.text, [
+                *first.uncertain_fields, f"Chưa kiểm tra lại được: {exc}"])
+        else:
+            image, verified = larger, True
+            result = ImageResult(second.text, list(dict.fromkeys([
+                *first.uncertain_fields, *second.uncertain_fields,
+                *differences(first.text, second.text)])))
     text, truncated = fit(result.text, MAX_TEXT_CHARS)
     uncertain = list(result.uncertain_fields)
     if truncated:
@@ -90,6 +121,7 @@ async def read_image(ctx: ToolContext, path: str, prompt: str, *,
     if data.get("frames", 1) > 1:
         uncertain.append(f"Tệp có {data['frames']} khung/trang; chỉ khung đầu được đọc")
     return {"source": path, "text": text, "uncertain_fields": uncertain,
+            "verified": verified,
             "image": {"original_width": data["original_width"],
                       "original_height": data["original_height"],
                       "sent_width": image.width, "sent_height": image.height, "crop": crop}}
