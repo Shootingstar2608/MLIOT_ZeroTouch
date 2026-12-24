@@ -9,7 +9,7 @@ mỗi nội dung đều biết lấy từ trang nào, bằng cách nào, và ph�
 |---|---|---|
 | PR 1, 23/12 | PDF text, provenance theo trang | Xong, có test |
 | PR 2, 24/12 | PDF scan và ảnh qua `ctx.vision` | Xong, có test và thử gateway thật |
-| PR 3, 26/12 | Crop, dấu ✓/✗, chữ bị gạch, uncertainty | Xong phần tool; cần đo thêm trên chữ viết tay |
+| PR 3, 26/12 | Crop, dấu ✓/✗, chữ bị gạch, uncertainty | Xong phần tool; chữ viết tay đạt khoảng 86% số trường |
 | PR 3 | Hiệu lực văn bản (bản nào còn áp dụng) | Chưa làm |
 | Nghiệm thu | Chạy trong container bằng `track2 run` | **Chưa làm**, máy phát triển chưa có Docker |
 
@@ -123,7 +123,36 @@ Toàn bộ repo trên nhánh này: 48 passed, 9 skipped.
 | Cùng phiếu | V Pro | Đúng số 12; "Thành Công" thành "Thanh Công", có báo; bỏ sót chữ "tiền", không báo | 1.176 | 7,0 |
 | Cùng phiếu | V Flash | Hết giờ sau 45 giây | – | 45,7 |
 
-Mẫu quá nhỏ để xếp hạng model.
+Đây là lần thử ban đầu; số đo dùng để so sánh nằm ở mục dưới.
+
+### Tầng 2c: bộ đo độ chính xác qua gateway (24–25/12/2026)
+
+24 ảnh của kit Public, 206 trường, mỗi model đọc mỗi ảnh hai lượt. Đáp án ghi tay từ ảnh gốc trước
+khi chạy model. Một trường chỉ đúng khi khớp trọn vẹn, kể cả dấu; sai một dấu cũng tính là sai.
+
+| Nhóm (số ảnh) | V Swift | V Pro |
+|---|---:|---:|
+| Phiếu viết tay (8) | 138/160 (86,2%) | 138/160 (86,2%) |
+| Hóa đơn in (6) | 108/114 (94,7%) | 111/114 (97,4%) |
+| Bảng, chứng từ (4) | 82/82 (100%) | 79/82 (96,3%) |
+| Biểu mẫu, dấu ✓/✗, chữ gạch (6) | 54/56 (96,4%) | 52/56 (92,9%) |
+| **Tổng** | **382/412 (92,7%)** | **380/412 (92,2%)** |
+| Lượt đọc đúng mọi trường | 26/48 | 26/48 |
+| Trường sai trong ảnh không có cảnh báo nào | 29/30 | 24/32 |
+| Ảnh có lỗi khác nhau giữa hai lượt | 4/24 | 10/24 |
+| Thời gian trung vị | 3,7 giây | 5,4 giây |
+
+- Hai model gần như ngang nhau; mẫu này không đủ để nói model nào tốt hơn.
+- Đọc lại cùng ảnh bằng cùng model ít có ích: trong 15 trường V Swift sai ở lượt đầu, lượt hai chỉ
+  đúng 3. V Pro đọc đúng 8 trong 15 trường đó, nên so hai model bắt được nhiều lỗi hơn.
+- Có lượt V Pro đọc sai cả số tiền lẫn phần bằng chữ theo cùng một hướng, không cảnh báo. So số với
+  chữ trong cùng một lượt đọc không bắt được lỗi này.
+- Gateway trả HTTP 429 cho 126 lượt gọi khi chạy song song; các lượt này được chạy lại chậm hơn và
+  không tính vào điểm.
+- Đây không phải điểm của BTC. Bộ đo chưa gồm PDF nhiều trang và chưa đo việc đọc lại bằng crop.
+
+Ảnh, đáp án và script nằm ở `artifacts/vision_eval/` trên máy phát triển. Thư mục này không vào Git
+vì chứa nội dung task kit.
 
 ### Chưa kiểm chứng
 
@@ -142,9 +171,10 @@ Mẫu quá nhỏ để xếp hạng model.
 ## Cần nhóm trưởng (A) xem
 
 1. **Chọn model cho vision.** `model_client.vision` luôn dùng model đầu tiên trong
-   `VNPTAI_MODELS`. Nên đo V Pro cho chữ viết tay.
+   `VNPTAI_MODELS`. Đổi sang V Pro không cải thiện chữ viết tay trong bộ đo; muốn đối chiếu hai
+   model thì `ctx.vision` cần cho phép chọn model.
 2. **Lỗi mạng khi gọi vision làm dừng cả task**, vì registry chuyển tiếp `APIError`. Khi thử đã
-   gặp `APIConnectionError` và `APITimeoutError`. Cần quyết định có retry ở core hay không.
+   gặp `APIConnectionError`, `APITimeoutError` và HTTP 429 do gọi quá nhanh. Cần quyết định có retry ở core hay không.
 3. **Dependency cho CI** (không tự sửa `pyproject.toml`): thêm `pypdfium2` và `pillow` vào nhóm
    `dev`, hoặc cài `poppler-utils`. Nếu không, CI sẽ bỏ qua phần lớn test chạy PDF thật.
 4. **Xung đột tên test khi ghép nhánh:** `tests/web` và `tests/desktop` đều có
