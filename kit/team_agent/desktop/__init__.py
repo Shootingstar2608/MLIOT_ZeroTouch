@@ -98,9 +98,10 @@ def build_tools(ctx: ToolContext) -> list[ToolSpec]:
         ToolSpec(
             name="desktop_perform_action",
             description=(
-                "Execute a GUI input action ('click', 'double_click', 'type', 'key', "
-                "'scroll', 'wait') on backend 'x11' or 'gui_http'. Reports save_confirmed=False "
-                "when the save state has not been verified."
+                "Execute a GUI input action ('click', 'double_click', 'right_click', "
+                "'drag', 'type', 'key', 'scroll', 'wait') on backend 'x11' or 'gui_http'. "
+                "Supports optional src_size/dst_size/crop_offset for coordinate mapping. "
+                "Reports save_confirmed=False when the save state has not been verified."
             ),
             parameters={
                 "type": "object",
@@ -119,10 +120,30 @@ def build_tools(ctx: ToolContext) -> list[ToolSpec]:
                             },
                             "x": {"type": "integer", "minimum": 0},
                             "y": {"type": "integer", "minimum": 0},
+                            "to_x": {"type": "integer", "minimum": 0},
+                            "to_y": {"type": "integer", "minimum": 0},
                             "text": {"type": "string"},
                             "key": {"type": "string"},
                             "delta": {"type": "integer"},
                             "wait_sec": {"type": "number", "exclusiveMinimum": 0},
+                            "src_size": {
+                                "type": "array",
+                                "items": {"type": "integer", "minimum": 1},
+                                "minItems": 2,
+                                "maxItems": 2,
+                            },
+                            "dst_size": {
+                                "type": "array",
+                                "items": {"type": "integer", "minimum": 1},
+                                "minItems": 2,
+                                "maxItems": 2,
+                            },
+                            "crop_offset": {
+                                "type": "array",
+                                "items": {"type": "integer"},
+                                "minItems": 2,
+                                "maxItems": 2,
+                            },
                             "save_confirmed": {"type": "boolean"},
                         },
                         "required": ["type"],
@@ -135,7 +156,5 @@ def build_tools(ctx: ToolContext) -> list[ToolSpec]:
                 "required": ["backend", "action"],
                 "additionalProperties": False,
             },
-            handler=_handle_perform_action,
-            timeout_sec=25.0,
         ),
     ]

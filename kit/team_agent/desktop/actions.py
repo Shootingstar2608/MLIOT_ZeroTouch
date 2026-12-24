@@ -6,10 +6,65 @@ import shlex
 from typing import Any
 
 from ..contracts import ToolContext
+from .screenshots import map_coordinates
 
-SUPPORTED_ACTIONS = {"click", "double_click", "type", "key", "scroll", "wait"}
+SUPPORTED_ACTIONS = {"click", "double_click", "right_click", "drag", "type", "key", "scroll", "wait"}
 SUPPORTED_BACKENDS = {"x11", "gui_http"}
 
+def _parse_size_pair(value: Any, name: str) -> tuple[int, int]:
+    if not isinstance(value, (list, tuple)) or len(value) != 2:
+        raise ValueError(f"{name} must be a 2-item list/tuple [width, height].")
+    w, h = int(value[0]), int(value[1])
+    if w <= 0 or h <= 0:
+        raise ValueError(f"{name} values must be > 0.")
+    return w, h
+
+
+def _parse_offset(value: Any) -> tuple[int, int]:
+    if value is None:
+        return (0, 0)
+    if not isinstance(value, (list, tuple)) or len(value) != 2:
+        raise ValueError("crop_offset must be a 2-item list/tuple [ox, oy].")
+    return int(value[0]), int(value[1])
+
+
+def _normalize_action_coordinates(action: dict[str, Any]) -> tuple[dict[str, Any], bool]:
+    """Return a copy of action with coordinates mapped if src_size & dst_size are given."""
+    normalized = dict(action)
+    src_raw = normalized.pop("src_size", None)
+    dst_raw = normalized.pop("dst_size", None)
+    offset_raw = normalized.pop("crop_offset", None)
+
+    if src_raw is None and dst_raw is None:
+        return normalized, False
+    if src_raw is None or dst_raw is None:
+        raise ValueError("Both src_size and dst_size are required for coordinate mapping.")
+
+    src_size = _parse_size_pair(src_raw, "src_size")
+    dst_size = _parse_size_pair(dst_raw, "dst_size")
+    crop_offset = _parse_offset(offset_raw)
+
+    if normalized.get("x") is not None and normalized.get("y") is not None:
+        mx, my = map_coordinates(
+            float(normalized["x"]),
+            float(normalized["y"]),
+            src_size=src_size,
+            dst_size=dst_size,
+            crop_offset=crop_offset,
+        )
+        normalized["x"], normalized["y"] = mx, my
+
+    if normalized.get("to_x") is not None and normalized.get("to_y") is not None:
+        mto_x, mto_y = map_coordinates(
+            float(normalized["to_x"]),
+            float(normalized["to_y"]),
+            src_size=src_size,
+            dst_size=dst_size,
+            crop_offset=crop_offset,
+        )
+        normalized["to_x"], normalized["to_y"] = mto_x, mto_y
+
+    return normalized, True
 
 def _validate_action_dict(action: dict[str, Any]) -> str | None:
     if not isinstance(action, dict):
@@ -106,7 +161,17 @@ async def perform_action(
             "retryable": False,
         }
 
-    err = _validate_action_dict(action)
+    try:
+        normalized_action, coords_mapped = _normalize_action_coordinates(action)
+    except (ValueError, TypeError) as exc:
+        return {
+            "ok": False,
+            "error_code": "invalid_params",
+            "message": str(exc),
+            "retryable": False,
+        }
+
+    err = _validate_action_dict(normalized_action)
     if err:
         return {
             "ok": False,
@@ -124,12 +189,12 @@ async def perform_action(
             "retryable": False,
         }
 
-    act = action.get("type") or action.get("action")
+    act = normalized_action.get("type") or normalized_action.get("action")
     effective_timeout = min(timeout_sec, max(1.0, remaining))
     if backend == "x11":
-        cmd = _build_x11_action_command(action, display)
+        cmd = _build_x11_action_command(normalized_action, display)
     else:
-        cmd = _build_gui_http_action_command(action, action_url, token_env)
+        cmd = _build_gui_http_action_command(normalized_action, action_url, token_env)
 
     exec_res = await ctx.exec(cmd, timeout_sec=effective_timeout)
     if exec_res.exit_code != 0:
@@ -141,13 +206,14 @@ async def perform_action(
             "message": f"Running '{act}' on {backend} failed: {stderr}",
         }
 
-    save_confirmed = bool(action.get("save_confirmed", False))
+    save_confirmed = bool(normalized_action.get("save_confirmed", False))
     return {
         "ok": True,
         "backend": backend,
         "action": act,
+        "coords_mapped": coords_mapped,
         "save_confirmed": save_confirmed,
         "state_note": ("Saved." if save_confirmed else "Unsaved; check screen and save."),
-        "details": dict(action),
+        "details": dict(normalized_action),
         "raw_stdout": exec_res.stdout.strip(),
     }

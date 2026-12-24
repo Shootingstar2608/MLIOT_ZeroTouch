@@ -99,3 +99,58 @@ async def test_invalid_params_rejected():
 
     assert res["ok"] is False
     assert res["error_code"] == "invalid_params"
+
+@pytest.mark.asyncio
+async def test_right_click_x11():
+    ctx = FakeToolContext(ExecResult(exit_code=0, stdout='{"ok": true, "action": "right_click"}'))
+    res = await perform_action(
+        ctx,
+        backend="x11",
+        action={"type": "right_click", "x": 150, "y": 250},
+    )
+
+    assert res["ok"] is True
+    assert res["action"] == "right_click"
+    assert res["coords_mapped"] is False
+    assert "'3'" in ctx.commands[0]
+
+
+@pytest.mark.asyncio
+async def test_drag_with_coordinate_mapping():
+    ctx = FakeToolContext(ExecResult(exit_code=0, stdout='{"ok": true, "action": "drag"}'))
+    res = await perform_action(
+        ctx,
+        backend="x11",
+        action={
+            "type": "drag",
+            "x": 100,
+            "y": 50,
+            "to_x": 200,
+            "to_y": 150,
+            "src_size": [320, 200],
+            "dst_size": [640, 400],
+            "crop_offset": [100, 50],
+        },
+    )
+
+    assert res["ok"] is True
+    assert res["action"] == "drag"
+    assert res["coords_mapped"] is True
+    # (100, 50) -> (300, 150), (200, 150) -> (500, 350)
+    assert res["details"]["x"] == 300
+    assert res["details"]["y"] == 150
+    assert res["details"]["to_x"] == 500
+    assert res["details"]["to_y"] == 350
+
+
+@pytest.mark.asyncio
+async def test_drag_missing_destination_rejected():
+    ctx = FakeToolContext(ExecResult(exit_code=0))
+    res = await perform_action(
+        ctx,
+        backend="x11",
+        action={"type": "drag", "x": 10, "y": 20},
+    )
+
+    assert res["ok"] is False
+    assert res["error_code"] == "invalid_params"
