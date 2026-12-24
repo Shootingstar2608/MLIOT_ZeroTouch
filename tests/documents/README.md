@@ -22,6 +22,7 @@ python -m pip install 'pypdfium2>=4.30,<6' 'pillow>=9,<14'
 | Ảnh có dấu ✓/✗ | `test_marks_source_and_uncertainty_survive` |
 | Dữ liệu bị gạch | `test_crossed_out_text_needs_visual_mode` |
 | Vùng mờ | `test_unreported_gap_is_still_marked_uncertain` |
+| Đọc sai mà không báo | `test_verify_enlarges_and_reports_silent_misreadings`, `test_differences_name_the_field_and_ignore_layout` |
 | Nhiều trang | `test_long_document_is_paged_and_out_of_range_is_explicit` |
 | Vượt page limit | `test_bad_arguments_never_reach_the_container`, `test_schema_limits_block_execution` |
 
