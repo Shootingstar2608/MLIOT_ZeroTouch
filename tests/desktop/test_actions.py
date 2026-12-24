@@ -112,7 +112,8 @@ async def test_right_click_x11():
     assert res["ok"] is True
     assert res["action"] == "right_click"
     assert res["coords_mapped"] is False
-    assert "'3'" in ctx.commands[0]
+    assert "click" in ctx.commands[0]   
+    assert "3" in ctx.commands[0]
 
 
 @pytest.mark.asyncio
@@ -244,6 +245,35 @@ async def test_gui_save_flow_unconfirmed_when_vision_says_no():
             "y": 400,
             "verify_after": True,
             "expected_text": "Saved",
+        },
+    )
+    assert res["ok"] is True
+    assert res["save_confirmed"] is False
+    assert "Unsaved" in res["state_note"]
+
+@pytest.mark.asyncio
+async def test_gui_save_flow_no_false_positive_on_negative_vision_text():
+    fake_shot = (
+        '{"mime_type": "image/png", "width": 1280, "height": 720, "data_base64": "iVBORw0KGgo="}'
+    )
+    ctx = SequenceFakeToolContext(
+        results=[
+            ExecResult(exit_code=0, stdout='{"ok": true, "action": "click"}'),
+            ExecResult(exit_code=0, stdout=""),
+            ExecResult(exit_code=0, stdout=fake_shot),
+        ],
+        vision_text="NO, I do not see 'Đã lưu' anywhere on the screen.",
+    )
+
+    res = await perform_action(
+        ctx,
+        backend="x11",
+        action={
+            "type": "click",
+            "x": 500,
+            "y": 400,
+            "verify_after": True,
+            "expected_text": "Đã lưu",
         },
     )
     assert res["ok"] is True

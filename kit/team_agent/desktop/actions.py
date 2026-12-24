@@ -72,7 +72,7 @@ def _validate_action_dict(action: dict[str, Any]) -> str | None:
     act = action.get("type") or action.get("action")
     if act not in SUPPORTED_ACTIONS:
         return f"Action '{act}' not supported. Only supported: {sorted(SUPPORTED_ACTIONS)}."
-    if act in {"click", "double_click"}:
+    if act in {"click", "double_click", "right_click"}:
         x, y = action.get("x"), action.get("y")
         if x is None or y is None or x < 0 or y < 0:
             return f"Action '{act}' requires x, y >= 0."
@@ -84,6 +84,13 @@ def _validate_action_dict(action: dict[str, Any]) -> str | None:
         return "Action 'scroll' requires delta != 0."
     elif act == "wait" and (action.get("wait_sec") is None or action.get("wait_sec") <= 0):
         return "Action 'wait' requires wait_sec > 0."
+    elif act == "drag":
+        x, y = action.get("x"), action.get("y")
+        to_x, to_y = action.get("to_x"), action.get("to_y")
+        if x is None or y is None or to_x is None or to_y is None:
+            return "Action 'drag' requires x, y, to_x, to_y."
+        if x < 0 or y < 0 or to_x < 0 or to_y < 0:
+            return "Action 'drag' coordinates must be >= 0."
     return None
 
 
@@ -184,6 +191,14 @@ async def verify_saved_state(
         }
 
     images = list(shot.get("images", []))
+    if not images and shot.get("image") is not None:
+        images = [shot["image"]]
+    if not images and shot.get("data_base64"):
+        from ..contracts import ImageInput
+        images = [ImageInput(
+            mime_type=str(shot.get("mime_type", "image/png")),
+            data_base64=str(shot["data_base64"]),
+        )]
     verification_text = ""
     save_confirmed = False
     if expected_text and images:
@@ -213,6 +228,7 @@ async def perform_action(
     *,
     display: str = ":99",
     action_url: str = "http://gui.local:8000/action",
+    gui_url: str = "http://gui.local:8000/screenshot",
     token_env: str = "GUI_HTTP_TOKEN",
     timeout_sec: float = 20.0,
 ) -> dict:
@@ -229,7 +245,6 @@ async def perform_action(
     verify_after = bool(action_copy.pop("verify_after", False))
     expected_text = action_copy.pop("expected_text", None)
     wait_after_sec = float(action_copy.pop("wait_after_sec", 0.5))
-
     try:
         normalized_action, coords_mapped = _normalize_action_coordinates(action_copy)
     except (ValueError, TypeError) as exc:
@@ -300,7 +315,8 @@ async def perform_action(
                 "details": dict(normalized_action),
                 "raw_stdout": exec_res.stdout.strip(),
             }
-        save_confirmed = bool(verify_res.get("save_confirmed", False))
+        upper = verification_text.upper()
+        save_confirmed = upper.startswith("YES")
         images = list(verify_res.get("images", []))
         verification_text = str(verify_res.get("verification_text", ""))
 
