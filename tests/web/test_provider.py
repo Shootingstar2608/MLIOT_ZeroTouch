@@ -18,8 +18,7 @@ def test_build_tools_registers_only_completed_web_tools_in_fixed_order(make_ctx)
     ctx = make_ctx()
     specs = build_tools(ctx)
     names = [s.name for s in specs]
-    assert names == ["web_request_page", "web_submit_form"]
-    assert "web_read_attachment" not in names
+    assert names == ["web_request_page", "web_submit_form", "web_read_attachment"]
 
     core_names = {s.name for s in build_core_tools(ctx)}
     assert not (set(names) & core_names)
@@ -47,6 +46,8 @@ async def test_web_tools_return_json_serializable_tool_result_and_tool_error(mak
     ).encode("utf-8")
 
     def handler(req):
+        if req["target"] == "/doc.txt":
+            return 200, [("Content-Type", "text/plain; charset=utf-8")], "Nội dung đính kèm".encode("utf-8")
         if req["method"] == "GET":
             return 200, [("Content-Type", "text/html; charset=utf-8")], html
         return 200, [("Content-Type", "text/html; charset=utf-8")], b"<p>Done</p>"
@@ -94,3 +95,26 @@ async def test_web_tools_return_json_serializable_tool_result_and_tool_error(mak
     assert s_err.error.code == "WEB_MISSING_REQUIRED_FIELDS"
     assert s_err.error.retryable is False
     json.dumps(s_err.data, allow_nan=False)
+
+    # Success path for web_read_attachment
+    a_ok = await tools["web_read_attachment"].handler({
+        "url": "http://shop/doc.txt",
+        "allowed_hosts": ["shop"],
+    })
+    assert isinstance(a_ok, ToolResult)
+    assert a_ok.ok is True and a_ok.error is None
+    assert a_ok.data["detected_type"] == "text"
+    assert "Nội dung đính kèm" in a_ok.data["text_preview"]
+    json.dumps(a_ok.data, allow_nan=False)
+
+    # Failure path for web_read_attachment
+    a_err = await tools["web_read_attachment"].handler({
+        "url": "http://evil.com/doc.txt",
+        "allowed_hosts": ["shop"],
+    })
+    assert isinstance(a_err, ToolResult)
+    assert a_err.ok is False
+    assert isinstance(a_err.error, ToolError)
+    assert a_err.error.code == "WEB_ALLOWLIST_BLOCKED"
+    assert a_err.error.retryable is False
+    json.dumps(a_err.data, allow_nan=False)

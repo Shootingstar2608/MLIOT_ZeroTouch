@@ -9,16 +9,20 @@ from __future__ import annotations
 import base64
 from datetime import timezone
 import email.utils
+import hashlib
 import http.client
+import io
 import ipaddress
 import json
 import os
+import posixpath
 import re
 import ssl
 import sys
 import time
 import unicodedata
 import urllib.parse
+import zipfile
 import zlib
 from typing import Any, Callable
 
@@ -40,6 +44,7 @@ _LOGIN_PATH_RE = re.compile(
 _LOGIN_QUERY_KEYS = frozenset({"next", "redirect", "return", "return_to", "returnto", "continue"})
 _REDIRECT_STATUSES = frozenset({301, 302, 303, 307, 308})
 _DEFAULT_COOKIE_DIR = "/tmp/team_agent_web_sessions"
+_DEFAULT_ATTACHMENT_DIR = "/tmp/team_agent_web_attachments"
 
 
 def nfc(text: str) -> str:
@@ -387,6 +392,90 @@ def _default_connection_factory(scheme: str, host: str, port: int | None, timeou
     return http.client.HTTPConnection(host, port=port, timeout=timeout)
 
 
+_MIME_EXT_MAP = {
+    "text/csv": ".csv",
+    "application/json": ".json",
+    "text/plain": ".txt",
+    "text/html": ".html",
+    "application/xhtml+xml": ".html",
+    "application/xml": ".xml",
+    "text/xml": ".xml",
+    "application/pdf": ".pdf",
+    "image/png": ".png",
+    "image/jpeg": ".jpg",
+    "image/gif": ".gif",
+    "image/webp": ".webp",
+}
+_SAFE_EXT_RE = re.compile(r"^\.[a-z0-9]{1,10}$")
+
+
+def _extract_cd_ext(content_disposition: str) -> str:
+    if not content_disposition:
+        return ""
+    m_star = re.search(r"filename\*\s*=\s*\"?[^;\"\s']*'[^;\"\s']*'([^;\"\s]+)\"?", content_disposition, re.I)
+    if m_star:
+        decoded = urllib.parse.unquote(m_star.group(1))
+        ext = posixpath.splitext(decoded)[1].lower()
+        if _SAFE_EXT_RE.match(ext):
+            return ext
+    m_plain = re.search(r'filename\s*=\s*(?:"([^"]+)"|([^;\s]+))', content_disposition, re.I)
+    if m_plain:
+        raw = m_plain.group(1) or m_plain.group(2) or ""
+        ext = posixpath.splitext(raw)[1].lower()
+        if _SAFE_EXT_RE.match(ext):
+            return ext
+    return ""
+
+
+def _infer_saved_extension(
+    decoded_bytes: bytes,
+    content_disposition: str,
+    final_url: str,
+    content_type: str,
+    fallback_hint: str,
+) -> str:
+    """Infer safe file extension after download using magic bytes first, then CD/URL/MIME."""
+    if decoded_bytes.startswith(b"\x89PNG\r\n\x1a\n"):
+        return ".png"
+    if decoded_bytes.startswith(b"\xff\xd8\xff"):
+        return ".jpg"
+    if decoded_bytes.startswith((b"GIF87a", b"GIF89a")):
+        return ".gif"
+    if len(decoded_bytes) >= 12 and decoded_bytes[:4] == b"RIFF" and decoded_bytes[8:12] == b"WEBP":
+        return ".webp"
+    if decoded_bytes.lstrip(b"\xef\xbb\xbf \t\r\n").startswith(b"%PDF-"):
+        return ".pdf"
+    if decoded_bytes.startswith(b"\x1f\x8b"):
+        return ".gz"
+    if decoded_bytes.startswith((b"PK\x03\x04", b"PK\x05\x06", b"PK\x07\x08")):
+        try:
+            with zipfile.ZipFile(io.BytesIO(decoded_bytes)) as zf:
+                names = set(zf.namelist())
+            if "[Content_Types].xml" in names:
+                if any(n.startswith("xl/") for n in names):
+                    return ".xlsx"
+                if any(n.startswith("word/") for n in names):
+                    return ".docx"
+                if any(n.startswith("ppt/") for n in names):
+                    return ".pptx"
+            return ".zip"
+        except (zipfile.BadZipFile, EOFError, zlib.error, ValueError):
+            pass
+    head = decoded_bytes[:512].lstrip(b"\xef\xbb\xbf \t\r\n").lower()
+    if head.startswith((b"<!doctype html", b"<html")):
+        return ".html"
+
+    for candidate in (
+        _extract_cd_ext(content_disposition),
+        posixpath.splitext(urllib.parse.unquote(urllib.parse.urlsplit(final_url).path))[1].lower(),
+        (fallback_hint or "").lower(),
+        _MIME_EXT_MAP.get((content_type or "").split(";", 1)[0].strip().lower(), ""),
+    ):
+        if _SAFE_EXT_RE.match(candidate):
+            return candidate
+    return ""
+
+
 def _error_payload(code: str, message: str, retryable: bool, **extra: Any) -> dict[str, Any]:
     out: dict[str, Any] = {
         "ok": False,
@@ -570,13 +659,12 @@ def run_http_spec(
                 decoded_bytes, decomp_truncated = _decompress_body(raw_body, content_encoding, max_bytes)
                 truncated = body_truncated or decomp_truncated
                 content_type = raw_headers.get("Content-Type") or "application/octet-stream"
-                charset = raw_headers.get_content_charset() or "utf-8"
-                try:
-                    body_text = nfc(decoded_bytes.decode(charset, errors="replace"))
-                except LookupError:
-                    body_text = nfc(decoded_bytes.decode("utf-8", errors="replace"))
 
                 resp_headers = {k.lower(): v for k, v in raw_headers.items()}
+                link_values = raw_headers.get_all("Link") or []
+                if len(link_values) > 1:
+                    resp_headers["link"] = ", ".join(link_values)
+
                 auth_suspected = (
                     status in (401, 403)
                     or "www-authenticate" in resp_headers
@@ -586,6 +674,74 @@ def run_http_spec(
                         and not _looks_like_login_url(initial_parsed)
                     )
                 )
+
+                if str(spec.get("mode") or "text") == "attachment":
+                    if truncated:
+                        return _error_payload(
+                            "WEB_ATTACHMENT_TOO_LARGE",
+                            f"Attachment exceeds max_bytes limit ({max_bytes} bytes).",
+                            False,
+                            url=url,
+                            final_url=cur_url,
+                            status=status,
+                            max_bytes=max_bytes,
+                            redirect_chain=redirect_chain,
+                            cookies_sent=cookies_sent,
+                            cookies_received=cookies_received,
+                        )
+                    sha256_hex = hashlib.sha256(decoded_bytes).hexdigest()
+                    size_bytes = len(decoded_bytes)
+                    saved_path: str | None = None
+                    content_disposition = raw_headers.get("Content-Disposition") or ""
+                    if bool(spec.get("save_to_tmp", True)) and size_bytes > 0:
+                        att_dir = str(spec.get("attachment_dir") or _DEFAULT_ATTACHMENT_DIR)
+                        safe_sess = re.sub(r"[^A-Za-z0-9_.-]", "_", session_id or "default")[:64] or "default"
+                        safe_ext = _infer_saved_extension(
+                            decoded_bytes,
+                            content_disposition,
+                            cur_url,
+                            content_type,
+                            str(spec.get("save_ext_hint") or ""),
+                        )
+                        target_dir = os.path.join(att_dir, safe_sess)
+                        os.makedirs(target_dir, exist_ok=True)
+                        saved_path = os.path.join(target_dir, f"{sha256_hex[:16]}{safe_ext}")
+                        tmp_att = f"{saved_path}.tmp.{os.getpid()}.{time.monotonic_ns()}"
+                        try:
+                            with open(tmp_att, "wb") as afh:
+                                afh.write(decoded_bytes)
+                                afh.flush()
+                            os.replace(tmp_att, saved_path)
+                        finally:
+                            if os.path.exists(tmp_att):
+                                try:
+                                    os.unlink(tmp_att)
+                                except OSError:
+                                    pass
+                    return {
+                        "ok": True,
+                        "url": url,
+                        "final_url": cur_url,
+                        "status": status,
+                        "content_type": content_type,
+                        "content_disposition": raw_headers.get("Content-Disposition") or "",
+                        "headers": resp_headers,
+                        "size_bytes": size_bytes,
+                        "sha256": sha256_hex,
+                        "saved_path": saved_path,
+                        "body_b64": base64.b64encode(decoded_bytes).decode("ascii"),
+                        "redirect_chain": redirect_chain,
+                        "cookies_sent": cookies_sent,
+                        "cookies_received": cookies_received,
+                        "auth_required_suspected": auth_suspected,
+                    }
+
+                charset = raw_headers.get_content_charset() or "utf-8"
+                try:
+                    body_text = nfc(decoded_bytes.decode(charset, errors="replace"))
+                except LookupError:
+                    body_text = nfc(decoded_bytes.decode("utf-8", errors="replace"))
+
                 return {
                     "ok": True,
                     "url": url,
