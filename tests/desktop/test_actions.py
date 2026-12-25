@@ -345,3 +345,60 @@ async def test_gui_save_flow_requires_an_affirmative_verdict_with_evidence(visio
     assert res["ok"] is True
     assert res["save_confirmed"] is False
     assert "unverified" in res["state_note"]
+
+@pytest.mark.asyncio
+async def test_unicode_type_uses_clipboard_fallback_in_x11_script():
+    ctx = FakeToolContext(ExecResult(exit_code=0, stdout='{"ok": true, "action": "type", "method": "xclip_paste"}'))
+    res = await perform_action(
+        ctx,
+        backend="x11",
+        action={"type": "type", "text": "Báo cáo doanh số tháng 12/2026"},
+    )
+
+    assert res["ok"] is True
+    assert res["action"] == "type"
+    cmd = ctx.commands[0]
+    assert "xclip" in cmd
+    assert "xsel" in cmd
+    assert "ctrl+v" in cmd
+    assert "has_unicode" in cmd
+
+
+@pytest.mark.asyncio
+async def test_navigation_key_aliases_normalized():
+    for raw_key, expected in [
+        ("enter", "Return"),
+        ("esc", "Escape"),
+        ("shift+tab", "ISO_Left_Tab"),
+        ("backspace", "BackSpace"),
+        ("down", "Down"),
+    ]:
+        ctx = FakeToolContext(ExecResult(exit_code=0, stdout='{"ok": true, "action": "key"}'))
+        res = await perform_action(
+            ctx,
+            backend="x11",
+            action={"type": "key", "key": raw_key},
+        )
+        assert res["ok"] is True
+        assert expected in ctx.commands[0]
+
+
+@pytest.mark.asyncio
+async def test_gui_http_normalizes_key_alias_and_preserves_utf8():
+    ctx = FakeToolContext(ExecResult(exit_code=0, stdout='{"ok": true}'))
+    res_key = await perform_action(
+        ctx,
+        backend="gui_http",
+        action={"type": "key", "key": "esc"},
+    )
+    assert res_key["ok"] is True
+    assert "Escape" in ctx.commands[0]
+
+    res_type = await perform_action(
+        ctx,
+        backend="gui_http",
+        action={"type": "type", "text": "Hóa đơn 26/12"},
+    )
+    assert res_type["ok"] is True
+    assert "Hóa đơn 26/12" in ctx.commands[1]
+    assert "utf-8" in ctx.commands[1]
