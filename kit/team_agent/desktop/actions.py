@@ -10,6 +10,14 @@ from .screenshots import map_coordinates, capture_screen
 
 SUPPORTED_ACTIONS = {"click", "double_click", "right_click", "drag", "type", "key", "scroll", "wait"}
 SUPPORTED_BACKENDS = {"x11", "gui_http"}
+KEY_ALIASES = {"enter": "Return", "return": "Return", "esc": "Escape", "escape": "Escape", "tab": "Tab", "shift+tab": "ISO_Left_Tab",
+    "backspace": "BackSpace", "delete": "Delete", "del": "Delete", "space": "space", "up": "Up", "down": "Down", "left": "Left",
+    "right": "Right", "home": "Home", "end": "End", "pageup": "Prior", "pagedown": "Next",}
+
+
+def _normalize_key(raw_key: str) -> str:
+    key = raw_key.strip()
+    return KEY_ALIASES.get(key.lower(), key)
 
 def _parse_size_pair(value: Any, name: str) -> tuple[int, int]:
     if not isinstance(value, (list, tuple)) or len(value) != 2:
@@ -96,6 +104,10 @@ def _validate_action_dict(action: dict[str, Any]) -> str | None:
 
 def _build_x11_action_command(payload: dict[str, Any], display: str) -> str:
     data = dict(payload, display=display)
+    if data.get("type") == "key" and data.get("key"):
+        data["key"] = _normalize_key(str(data["key"]))
+    elif data.get("action") == "key" and data.get("key"):
+        data["key"] = _normalize_key(str(data["key"]))
     script = (
         "import json, os, shutil, subprocess, time\n"
         f"p = json.loads({json.dumps(data, ensure_ascii=False)!r})\n"
@@ -119,7 +131,16 @@ def _build_x11_action_command(payload: dict[str, Any], display: str) -> str:
         "        cmd = ['xdotool', 'mousedown', '1', 'sleep', '0.1',\n"
         "               'mousemove', str(p['to_x']), str(p['to_y']), 'sleep', '0.1']\n"
         "    elif act == 'type':\n"
-        "        cmd = ['xdotool', 'type', '--clearmodifiers', '--delay', '12', p['text']]\n"
+        "        text = p['text']\n"
+        "        has_unicode = any(ord(ch) > 127 for ch in text)\n"
+        "        if has_unicode and shutil.which('xclip'):\n"
+        "            subprocess.run(['xclip', '-selection', 'clipboard'], input=text.encode('utf-8'), env=env, check=True)\n"
+        "            cmd = ['xdotool', 'key', '--clearmodifiers', 'ctrl+v']\n"
+        "        elif has_unicode and shutil.which('xsel'):\n"
+        "            subprocess.run(['xsel', '--clipboard', '--input'], input=text.encode('utf-8'), env=env, check=True)\n"
+        "            cmd = ['xdotool', 'key', '--clearmodifiers', 'ctrl+v']\n"
+        "        else:\n"
+        "            cmd = ['xdotool', 'type', '--clearmodifiers', '--delay', '12', text]\n"
         "    elif act == 'key':\n"
         "        cmd = ['xdotool', 'key', '--clearmodifiers', p['key']]\n"
         "    elif act == 'scroll':\n"
@@ -138,9 +159,14 @@ def _build_x11_action_command(payload: dict[str, Any], display: str) -> str:
 
 
 def _build_gui_http_action_command(payload: dict[str, Any], action_url: str, token_env: str) -> str:
+    data = dict(payload)
+    if data.get("type") == "key" and data.get("key"):
+        data["key"] = _normalize_key(str(data["key"]))
+    elif data.get("action") == "key" and data.get("key"):
+        data["key"] = _normalize_key(str(data["key"]))
     script = (
         "import json, os, time, urllib.request\n"
-        f"body = json.loads({json.dumps(payload, ensure_ascii=False)!r})\n"
+        f"body = json.loads({json.dumps(data, ensure_ascii=False)!r})\n"
         "act = body.get('type') or body.get('action')\n"
         "if act == 'wait':\n"
         "    time.sleep(float(body['wait_sec']))\n"
