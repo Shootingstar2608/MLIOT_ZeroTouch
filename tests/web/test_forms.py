@@ -189,3 +189,81 @@ async def test_submit_form_get_method_and_action_contains_and_redirect_observed(
     assert res["outcome_observed"] == "redirected_response"
     assert "Found DH01" in res["observed_summary"]
 
+
+async def test_submit_form_refuses_ambiguous_delete_before_save_without_submitter(make_ctx):
+    html = (
+        '<form action="/orders/save" method="post">'
+        '<input type="text" name="title" value="Order 1">'
+        '<button type="submit" name="op" value="delete" formaction="/orders/delete">Delete</button>'
+        '<button type="submit" name="op" value="save">Save</button>'
+        '</form>'
+    ).encode("utf-8")
+
+    post_calls: list[dict] = []
+
+    def handler(req):
+        if req["method"] == "GET":
+            return 200, [("Content-Type", "text/html; charset=utf-8")], html
+        post_calls.append(req)
+        return 200, [("Content-Type", "text/html; charset=utf-8")], b"<p>Saved</p>"
+
+    ctx = make_ctx(handler)
+    # 1. Missing submitter must NOT silently trigger Delete!
+    res_none = await submit_form(ctx, "http://shop.local/orders/1", {"title": "Updated"}, allowed_hosts=["shop.local"])
+    assert res_none["ok"] is False
+    assert res_none["error"]["code"] == "WEB_AMBIGUOUS_SUBMITTER"
+    assert res_none["error"]["retryable"] is False
+    assert len(res_none["available_submitters"]) == 2
+    assert post_calls == []
+
+    # 2. Shared name="op" matching both Delete and Save is also ambiguous!
+    res_shared = await submit_form(
+        ctx, "http://shop.local/orders/1", {"title": "Updated"}, submitter="op", allowed_hosts=["shop.local"]
+    )
+    assert res_shared["ok"] is False
+    assert res_shared["error"]["code"] == "WEB_AMBIGUOUS_SUBMITTER"
+    assert post_calls == []
+
+    # 3. Explicit unique submitter="save" succeeds and posts to /orders/save
+    res_save = await submit_form(
+        ctx, "http://shop.local/orders/1", {"title": "Updated"}, submitter="save", allowed_hosts=["shop.local"]
+    )
+    assert res_save["ok"] is True
+    assert res_save["submitted_url"] == "http://shop.local/orders/save"
+    assert len(post_calls) == 1
+    assert b"op=save" in post_calls[0]["body"]
+
+
+async def test_submit_form_allows_identical_duplicate_buttons_and_ignores_disabled_delete(make_ctx):
+    html_dup = (
+        '<form action="/save" method="post">'
+        '<button type="submit">Save</button>'
+        '<input name="x" value="1">'
+        '<button type="submit">Save</button>'
+        '</form>'
+    ).encode("utf-8")
+    html_disabled_del = (
+        '<form action="/save" method="post">'
+        '<button type="submit" name="op" value="delete" formaction="/delete" disabled>Delete</button>'
+        '<input name="x" value="1">'
+        '<button type="submit" name="op" value="save">Save</button>'
+        '</form>'
+    ).encode("utf-8")
+
+    def handler(req):
+        if req["target"] == "/dup":
+            return 200, [("Content-Type", "text/html; charset=utf-8")], html_dup
+        if req["target"] == "/dis":
+            return 200, [("Content-Type", "text/html; charset=utf-8")], html_disabled_del
+        if req["target"] == "/save":
+            return 200, [("Content-Type", "text/html; charset=utf-8")], b"<p>OK</p>"
+        raise AssertionError(req)
+
+    ctx = make_ctx(handler)
+    r1 = await submit_form(ctx, "http://shop.local/dup", {}, allowed_hosts=["shop.local"])
+    assert r1["ok"] is True and r1["submitted_url"] == "http://shop.local/save"
+
+    r2 = await submit_form(ctx, "http://shop.local/dis", {}, allowed_hosts=["shop.local"])
+    assert r2["ok"] is True and r2["submitted_url"] == "http://shop.local/save"
+
+

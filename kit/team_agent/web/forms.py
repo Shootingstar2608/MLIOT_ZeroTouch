@@ -65,26 +65,81 @@ def _select_form(
     return best_form
 
 
+def _submitter_signature(sub: dict[str, Any], form: dict[str, Any]) -> tuple[str, str, str, str, str]:
+    name = sub.get("name", "")
+    value = sub.get("value", "") if name else ""
+    action = sub.get("formaction") or form["action"]
+    method = (sub.get("formmethod") or form["method"]).upper()
+    enctype = (sub.get("formenctype") or form["enctype"]).lower()
+    return (name, value, action, method, enctype)
+
+
+def _describe_submitters(submitters: list[dict[str, Any]]) -> list[dict[str, str]]:
+    out: list[dict[str, str]] = []
+    for s in submitters:
+        item: dict[str, str] = {}
+        for k in ("name", "value", "text", "formaction", "formmethod"):
+            if s.get(k):
+                item[k] = str(s[k])
+        out.append(item)
+    return out
+
+
 def _select_submitter(
     form: dict[str, Any],
     submitter: str | None,
-) -> tuple[dict[str, Any] | None, str | None]:
+) -> tuple[dict[str, Any] | None, str | None, str | None, list[dict[str, str]]]:
     enabled = [s for s in form.get("submitters", []) if not s.get("disabled")]
     if submitter is None:
-        return (enabled[0] if enabled else None), None
+        if not enabled:
+            return None, None, None, []
+        if len({_submitter_signature(s, form) for s in enabled}) > 1:
+            described = _describe_submitters(enabled)
+            labels = ", ".join(
+                s.get("text") or s.get("value") or s.get("name") or s.get("formaction") or "submit"
+                for s in described
+            )
+            return (
+                None,
+                "WEB_AMBIGUOUS_SUBMITTER",
+                f"Form has multiple distinct submit buttons ({labels}); specify 'submitter' explicitly to avoid triggering the wrong action.",
+                described,
+            )
+        return enabled[0], None, None, []
+
     needle = nfc(submitter)
-    for s in enabled:
-        if needle in {s.get("name", ""), s.get("value", ""), s.get("text", "")}:
-            return s, None
-    needle_low = needle.lower()
-    for s in enabled:
-        if needle_low in {
-            s.get("name", "").lower(),
-            s.get("value", "").lower(),
-            s.get("text", "").lower(),
-        }:
-            return s, None
-    return None, f"Enabled submitter matching {submitter!r} was not found in the form."
+    exact = [s for s in enabled if needle in {s.get("name", ""), s.get("value", ""), s.get("text", "")}]
+    matches = exact
+    if not matches:
+        needle_low = needle.lower()
+        matches = [
+            s for s in enabled
+            if needle_low in {
+                s.get("name", "").lower(),
+                s.get("value", "").lower(),
+                s.get("text", "").lower(),
+            }
+        ]
+    if not matches:
+        return (
+            None,
+            "WEB_SUBMITTER_NOT_FOUND",
+            f"Enabled submitter matching {submitter!r} was not found in the form.",
+            _describe_submitters(enabled),
+        )
+    if len({_submitter_signature(s, form) for s in matches}) > 1:
+        described = _describe_submitters(matches)
+        labels = ", ".join(
+            s.get("value") or s.get("text") or s.get("formaction") or s.get("name") or "submit"
+            for s in described
+        )
+        return (
+            None,
+            "WEB_AMBIGUOUS_SUBMITTER",
+            f"Submitter {submitter!r} matches multiple distinct buttons ({labels}); specify a unique value or label.",
+            described,
+        )
+    return matches[0], None, None, []
 
 
 def _escape_multipart_param(value: str) -> str:
@@ -311,9 +366,14 @@ async def submit_form(
             available_forms=len(parsed_forms),
         )
 
-    chosen_submitter, sub_err = _select_submitter(form, submitter)
-    if sub_err:
-        return _error_dict("WEB_SUBMITTER_NOT_FOUND", sub_err, retryable=False)
+    chosen_submitter, sub_code, sub_err, available_submitters = _select_submitter(form, submitter)
+    if sub_code and sub_err:
+        return _error_dict(
+            sub_code,
+            sub_err,
+            retryable=False,
+            available_submitters=available_submitters,
+        )
 
     entries, missing_required, skipped_disabled = _build_form_entries(
         form, fields or {}, chosen_submitter
