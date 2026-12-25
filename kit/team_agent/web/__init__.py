@@ -186,10 +186,12 @@ def build_tools(ctx: ToolContext) -> list[ToolSpec]:
         ToolSpec(
             "web_submit_form",
             "SIDE-EFFECT tool that may mutate server state: fetches the real HTML form from url, "
-            "preserves hidden/CSRF, readonly, and RFC 5322 in_reply_to/references fields, merges "
-            "caller fields, submits once, and returns only observed response details (alerts, "
-            "invalid_fields, status, outcome_observed). Do not assume success from HTTP 200; "
-            "verify saved state before retrying to avoid duplicate writes.",
+            "preserves hidden/CSRF, readonly, and RFC 5322 in_reply_to/references fields per HTML rules, "
+            "merges caller fields, submits once, and returns only observed response details (alerts, "
+            "invalid_fields, status, outcome_observed). Do not assume success from HTTP 200; verify "
+            "saved state before retrying to avoid duplicate writes. If multiple forms match, inspect "
+            "form hints and select one with form_index, form_id, or action_contains. All supplied "
+            "selectors must match.",
             submit_form_schema,
             handle_submit_form,
             timeout_sec=40.0,

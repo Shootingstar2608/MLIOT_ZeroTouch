@@ -26,44 +26,35 @@ def _error_dict(code: str, message: str, *, retryable: bool = False, **extra: An
     return out
 
 
-def _select_form(
+def _matching_forms(
     forms: list[dict[str, Any]],
     fields: dict[str, Any],
     *,
     form_index: int | None,
     form_id: str | None,
     action_contains: str | None,
-) -> dict[str, Any] | None:
-    if not forms:
-        return None
-    if form_id is not None:
-        target = nfc(form_id)
-        for f in forms:
-            if f.get("id") == target or f.get("name") == target:
-                return f
-        return None
-    if action_contains is not None:
-        needle = nfc(action_contains)
-        for f in forms:
-            if needle in str(f.get("action", "")):
-                return f
-        return None
-    if form_index is not None:
-        if 0 <= form_index < len(forms):
-            return forms[form_index]
-        return None
-    if len(forms) == 1 or not fields:
-        return forms[0]
+) -> list[dict[str, Any]]:
+    if any(selector is not None for selector in (form_index, form_id, action_contains)):
+        if form_index is not None:
+            forms = [forms[form_index]] if 0 <= form_index < len(forms) else []
+        if form_id is not None:
+            target = nfc(form_id)
+            forms = [form for form in forms if target in (form["id"], form["name"])]
+        if action_contains is not None:
+            needle = nfc(action_contains)
+            forms = [form for form in forms if needle in form["action"]]
+        return forms
+
+    if len(forms) <= 1 or not fields:
+        return forms
+
     wanted = {nfc(str(k)) for k in fields}
-    best_form = forms[0]
-    best_score = -1
-    for f in forms:
-        fnames = {fld.get("name", "") for fld in f.get("fields", []) if not fld.get("disabled")}
-        score = len(wanted & fnames)
-        if score > best_score:
-            best_score = score
-            best_form = f
-    return best_form
+    scores = [
+        len(wanted.intersection(field["name"] for field in form["fields"] if not field.get("disabled")))
+        for form in forms
+    ]
+    best_score = max(scores)
+    return [form for form, score in zip(forms, scores) if score == best_score]
 
 
 def _submitter_signature(sub: dict[str, Any], form: dict[str, Any]) -> tuple[str, str, str, str, str]:
@@ -440,14 +431,14 @@ async def submit_form(
         return source_page
 
     parsed_forms = source_page.get("_parsed_forms") or []
-    form = _select_form(
+    matches = _matching_forms(
         parsed_forms,
         fields or {},
         form_index=form_index,
         form_id=form_id,
         action_contains=action_contains,
     )
-    if form is None:
+    if not matches:
         return _error_dict(
             "WEB_FORM_NOT_FOUND",
             "No matching HTML form was found on the source page; inspect forms via web_request_page first.",
@@ -455,7 +446,16 @@ async def submit_form(
             final_url=source_page.get("final_url"),
             available_forms=len(parsed_forms),
         )
+    if len(matches) > 1:
+        return _error_dict(
+            "WEB_AMBIGUOUS_FORM",
+            "Multiple HTML forms match. Inspect forms via web_request_page and select one "
+            "with 'form_index', 'form_id', or 'action_contains'.",
+            final_url=source_page.get("final_url"),
+            matching_form_indexes=[form["index"] for form in matches],
+        )
 
+    form = matches[0]
     chosen_submitter, sub_code, sub_err, available_submitters = _select_submitter(form, submitter)
     if sub_code and sub_err:
         return _error_dict(
