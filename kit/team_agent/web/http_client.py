@@ -13,9 +13,9 @@ import urllib.parse
 from ..contracts import ToolContext
 from ._html import distill_html
 from ._mail import (
-    build_thread_summary,
     extract_mail_thread_from_html,
     extract_mail_thread_from_json,
+    summarize_normalized_thread,
 )
 from ._runner import nfc, validate_url
 
@@ -639,5 +639,5 @@ async def request_page(
     if stopped_reason:
         agg["pagination_stopped_reason"] = stopped_reason
     if merged_mail_msgs:
-        agg["mail_thread"] = build_thread_summary(merged_mail_msgs)
+        agg["mail_thread"] = summarize_normalized_thread(merged_mail_msgs)
     return agg

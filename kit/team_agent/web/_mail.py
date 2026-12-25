@@ -160,7 +160,7 @@ def build_reply_headers(message: dict[str, Any]) -> dict[str, str]:
     }
 
 
-def _normalize_message_dict(raw: dict[str, Any], orig_index: int) -> dict[str, Any] | None:
+def _normalize_message_dict(raw: dict[str, Any]) -> dict[str, Any] | None:
     lowered: dict[str, Any] = {}
     for k, v in raw.items():
         if isinstance(k, str):
@@ -198,7 +198,6 @@ def _normalize_message_dict(raw: dict[str, Any], orig_index: int) -> dict[str, A
     ts = parse_mail_timestamp(date_raw)
     is_amend, signals = detect_amendment(subject, body)
     return {
-        "_orig_index": orig_index,
         "message_id": msg_id,
         "in_reply_to": in_reply_to,
         "references": references,
@@ -423,7 +422,7 @@ def _order_thread_messages(normalized: list[dict[str, Any]]) -> list[dict[str, A
         return (
             0 if m["timestamp"] is not None else 1,
             m["timestamp"] if m["timestamp"] is not None else 0.0,
-            m["_orig_index"],
+            idx,
         )
 
     id_to_idx: dict[str, int] = {}
@@ -485,21 +484,23 @@ def _order_thread_messages(normalized: list[dict[str, Any]]) -> list[dict[str, A
 def build_thread_summary(raw_messages: list[dict[str, Any]]) -> dict[str, Any] | None:
     """Normalize, sort deterministically, detect amendments, and compute RFC 5322 reply headers."""
     normalized: list[dict[str, Any]] = []
-    for idx, raw in enumerate(raw_messages):
+    for raw in raw_messages:
         if isinstance(raw, dict):
-            item = _normalize_message_dict(raw, idx)
+            item = _normalize_message_dict(raw)
             if item is not None:
                 normalized.append(item)
+    return summarize_normalized_thread(normalized)
+
+
+def summarize_normalized_thread(normalized: list[dict[str, Any]]) -> dict[str, Any] | None:
+    """Order normalized messages and retain amendment evidence from their original bodies."""
     if not normalized:
         return None
 
-    normalized = _order_thread_messages(normalized)
-
     messages: list[dict[str, Any]] = []
     amendment_messages: list[dict[str, Any]] = []
-    for pos, item in enumerate(normalized):
-        clean_msg = {k: v for k, v in item.items() if not k.startswith("_")}
-        clean_msg["position"] = pos
+    for pos, item in enumerate(_order_thread_messages(normalized)):
+        clean_msg = {**item, "position": pos}
         messages.append(clean_msg)
         if clean_msg["is_amendment"]:
             amendment_messages.append({

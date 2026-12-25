@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import gzip
+import json
 import unicodedata
 import urllib.parse
 import zlib
@@ -586,6 +587,43 @@ async def test_pagination_stops_on_no_new_content_and_json_mail_thread_amendment
     assert mt["latest_message_id"] == "<b@mail.local>"
     assert mt["reply_headers"]["in_reply_to"] == "<b@mail.local>"
     assert mt["reply_headers"]["references"] == "<a@mail.local> <b@mail.local>"
+
+
+@pytest.mark.parametrize("body_prefix", ["", "Nội dung tham khảo. " * 40], ids=["short-body", "beyond-preview"])
+async def test_pagination_preserves_amendment_detected_in_message_body(make_ctx, body_prefix):
+    original = "<original@mail.local>"
+    correction = "<correction@mail.local>"
+
+    def handler(req):
+        headers = [("Content-Type", "application/json; charset=utf-8")]
+        if req["target"] == "/thread":
+            headers.append(("Link", '</thread?page=2>; rel="next"'))
+            message = {"message_id": original, "subject": "Báo giá", "body": "Giá 100."}
+        else:
+            assert req["target"] == "/thread?page=2"
+            message = {
+                "message_id": correction,
+                "in_reply_to": original,
+                "subject": "Re: Báo giá",
+                "body": body_prefix + "Đính chính giá mới 120.",
+            }
+        return 200, headers, json.dumps({"messages": [message]}, ensure_ascii=False).encode("utf-8")
+
+    result = await request_page(
+        make_ctx(handler),
+        "http://mail.local/thread",
+        allowed_hosts=["mail.local"],
+        follow_pagination=True,
+    )
+
+    assert result["pages_fetched"] == 2
+    thread = result["mail_thread"]
+    assert [message["message_id"] for message in thread["messages"]] == [original, correction]
+    assert thread["has_amendment"] is True
+    assert [message["message_id"] for message in thread["amendment_messages"]] == [correction]
+    assert thread["amendment_messages"][0]["amendment_signals"] == ["đính chính"]
+    assert thread["reply_headers"]["in_reply_to"] == correction
+    assert len(thread["messages"][1]["body_preview"]) <= 600
 
 
 async def test_pagination_merges_30_rows_across_3_pages_in_compact_mode(make_ctx):
