@@ -324,6 +324,121 @@ async def _request_single_page(
     return result
 
 
+_PAGINATION_MAX_CHARS_CEILING = 32_000
+_PAGINATION_MAX_ROWS_CEILING = 200
+
+
+def _water_fill_allocations(lengths: list[int], budget: int) -> list[int]:
+    """Allocate `budget` characters across pages via water-filling so short pages keep 100%."""
+    n = len(lengths)
+    alloc = [0] * n
+    remaining_indices = list(range(n))
+    remaining_budget = max(0, budget)
+    while remaining_indices and remaining_budget > 0:
+        share = remaining_budget // len(remaining_indices)
+        short = [i for i in remaining_indices if lengths[i] <= share]
+        if not short:
+            rem = remaining_budget % len(remaining_indices)
+            for pos, i in enumerate(remaining_indices):
+                alloc[i] = min(lengths[i], share + (1 if pos < rem else 0))
+            remaining_budget = 0
+            break
+        short_set = set(short)
+        for i in short:
+            alloc[i] = lengths[i]
+            remaining_budget -= lengths[i]
+        remaining_indices = [i for i in remaining_indices if i not in short_set]
+    return alloc
+
+
+def _merge_paginated_text(
+    pages: list[dict[str, Any]],
+    *,
+    effective_max_chars: int,
+) -> tuple[str, bool]:
+    """Merge page text previews using water-filling when exceeding effective_max_chars."""
+    if len(pages) == 1:
+        raw_text = str(pages[0].get("text_preview") or "")
+        was_cut = len(raw_text) > effective_max_chars or bool(pages[0].get("truncated"))
+        return raw_text[:effective_max_chars], was_cut
+
+    active = [(i, str(p.get("text_preview") or "")) for i, p in enumerate(pages) if p.get("text_preview")]
+    if not active:
+        return "", any(bool(p.get("truncated")) for p in pages)
+
+    full_parts = [f"[Page {idx + 1}] {txt}" for idx, txt in active]
+    full_joined = "\n\n".join(full_parts)
+    source_truncated = any(bool(p.get("truncated")) for p in pages)
+    if len(full_joined) <= effective_max_chars:
+        return full_joined, source_truncated
+
+    prefixes = [f"[Page {idx + 1}] " for idx, _ in active]
+    framing_len = sum(len(pfx) for pfx in prefixes) + 2 * max(0, len(active) - 1)
+    content_budget = max(0, effective_max_chars - framing_len)
+    lengths = [len(txt) for _, txt in active]
+    allocations = _water_fill_allocations(lengths, content_budget)
+
+    out_parts: list[str] = []
+    any_cut = source_truncated
+    for (idx, txt), pfx, limit in zip(active, prefixes, allocations):
+        if limit < len(txt):
+            any_cut = True
+        out_parts.append(f"{pfx}{txt[:limit]}")
+    joined = "\n\n".join(out_parts)
+    if len(joined) > effective_max_chars:
+        joined = joined[:effective_max_chars]
+        any_cut = True
+    return joined, any_cut
+
+
+def _merge_paginated_tables(
+    pages: list[dict[str, Any]],
+    *,
+    detail: str,
+) -> tuple[list[dict[str, Any]], int, int, bool]:
+    """Merge tables across fetched pages with effective_max_rows scaled by pages_fetched."""
+    max_tables = 10 if detail == "full" else 5
+    base_max_rows = 40 if detail == "full" else 15
+    effective_max_rows = min(base_max_rows * len(pages), _PAGINATION_MAX_ROWS_CEILING)
+
+    merged_tables: list[dict[str, Any]] = []
+    total_rows_fetched = 0
+    any_truncated = False
+
+    for p in pages:
+        for tbl in p.get("tables") or []:
+            src_rows = list(tbl.get("rows") or [])
+            total_rows_fetched += len(src_rows)
+            if tbl.get("truncated"):
+                any_truncated = True
+            if merged_tables and merged_tables[-1]["headers"] == tbl["headers"]:
+                combined_rows = merged_tables[-1]["rows"] + src_rows
+                if len(combined_rows) > effective_max_rows:
+                    merged_tables[-1]["rows"] = combined_rows[:effective_max_rows]
+                    merged_tables[-1]["truncated"] = True
+                    any_truncated = True
+                else:
+                    merged_tables[-1]["rows"] = combined_rows
+                    if tbl.get("truncated"):
+                        merged_tables[-1]["truncated"] = True
+            elif len(merged_tables) < max_tables:
+                kept = src_rows[:effective_max_rows]
+                tbl_trunc = bool(tbl.get("truncated")) or len(src_rows) > effective_max_rows
+                if tbl_trunc:
+                    any_truncated = True
+                merged_tables.append({
+                    "headers": list(tbl["headers"]),
+                    "rows": kept,
+                    "truncated": tbl_trunc,
+                })
+            else:
+                any_truncated = True
+
+    returned_rows = sum(len(t["rows"]) for t in merged_tables)
+    tables_truncated = any_truncated or (returned_rows < total_rows_fetched)
+    return merged_tables, total_rows_fetched, returned_rows, tables_truncated
+
+
 async def request_page(
     ctx: ToolContext,
     url: str,
@@ -355,6 +470,9 @@ async def request_page(
             f"Unsupported HTTP method {norm_method!r}; use one of {sorted(_ALLOWED_METHODS)}.",
         )
 
+    paginating = bool(follow_pagination) and norm_method == "GET"
+    page_fetch_max_chars = _PAGINATION_MAX_CHARS_CEILING if paginating else max_chars
+
     first = await _request_single_page(
         ctx,
         norm_url,
@@ -368,19 +486,16 @@ async def request_page(
         allowed_hosts=allowed_hosts,
         max_redirects=max_redirects,
         max_bytes=max_bytes,
-        max_chars=max_chars,
+        max_chars=page_fetch_max_chars,
         detail=detail,
         timeout_sec=timeout_sec,
         follow_redirects=follow_redirects,
         include_raw_forms=include_raw_forms,
     )
-    if not first.get("ok") or not follow_pagination or norm_method != "GET":
+    if not first.get("ok") or not paginating:
         return first
 
     capped_max_pages = max(1, min(int(max_pages), 10))
-    if capped_max_pages <= 1 or not first.get("next_url"):
-        return first
-
     visited_urls: set[str] = {_canonical_url(first["url"]), _canonical_url(first["final_url"])}
     seen_fingerprints: set[str] = {_content_fingerprint(first)}
     pages: list[dict[str, Any]] = [first]
@@ -412,7 +527,7 @@ async def request_page(
             allowed_hosts=allowed_hosts,
             max_redirects=max_redirects,
             max_bytes=max_bytes,
-            max_chars=max_chars,
+            max_chars=page_fetch_max_chars,
             detail=detail,
             timeout_sec=timeout_sec,
             follow_redirects=follow_redirects,
@@ -438,14 +553,12 @@ async def request_page(
             stopped_reason = "auth_required"
             break
 
-    if len(pages) == 1 and stopped_reason is None:
-        return first
-
-    # Compact aggregation across fetched pages without context explosion
-    text_parts = [f"[Page {i + 1}] {p['text_preview']}" for i, p in enumerate(pages) if p.get("text_preview")]
-    combined_text = "\n\n".join(text_parts)
-    text_truncated = len(combined_text) > max_chars or any(p.get("truncated") for p in pages)
-    combined_text = combined_text[:max_chars]
+    # Step 3: Accuracy-first aggregation with water-filling text budget and scaled table rows
+    pages_fetched = len(pages)
+    effective_max_chars = min(max(max_chars, max_chars * pages_fetched), _PAGINATION_MAX_CHARS_CEILING)
+    combined_text, text_truncated = _merge_paginated_text(
+        pages, effective_max_chars=effective_max_chars
+    )
 
     merged_alerts: list[str] = []
     for p in pages:
@@ -453,21 +566,9 @@ async def request_page(
             if a not in merged_alerts:
                 merged_alerts.append(a)
 
-    merged_tables: list[dict[str, Any]] = []
-    max_tables = 10 if detail == "full" else 5
-    max_rows = 40 if detail == "full" else 15
-    for p in pages:
-        for tbl in p.get("tables") or []:
-            if merged_tables and merged_tables[-1]["headers"] == tbl["headers"]:
-                combined_rows = merged_tables[-1]["rows"] + tbl["rows"]
-                merged_tables[-1]["rows"] = combined_rows[:max_rows]
-                merged_tables[-1]["truncated"] = merged_tables[-1]["truncated"] or len(combined_rows) > max_rows
-            elif len(merged_tables) < max_tables:
-                merged_tables.append({
-                    "headers": list(tbl["headers"]),
-                    "rows": list(tbl["rows"][:max_rows]),
-                    "truncated": bool(tbl.get("truncated")) or len(tbl["rows"]) > max_rows,
-                })
+    merged_tables, total_rows_fetched, returned_rows, tables_truncated = _merge_paginated_tables(
+        pages, detail=detail
+    )
 
     merged_links: list[dict[str, str]] = []
     seen_link_keys: set[tuple[str, str]] = set()
@@ -497,18 +598,31 @@ async def request_page(
                 merged_mail_msgs.append(msg)
 
     last = pages[-1]
-    remaining_next = last.get("next_url")
-    if stopped_reason in {"cycle_detected", "allowlist_blocked", "unchanged_final_url", "no_new_content"}:
-        remaining_next = None
-    elif remaining_next and _canonical_url(remaining_next) in visited_urls:
-        remaining_next = None
+    remaining_next: str | None = None
+    if stopped_reason is not None:
+        stop_reason = stopped_reason
+    else:
+        last_next = last.get("next_url")
+        if not last_next:
+            stop_reason = "no_next_link"
+        elif _canonical_url(last_next) in visited_urls:
+            stop_reason = "cycle_detected"
+        elif validate_url(last_next, allowed_hosts)[1] is not None:
+            stop_reason = "allowlist_blocked"
+        else:
+            stop_reason = "max_pages_reached"
+            remaining_next = last_next
 
     agg = dict(first)
     agg.update({
         "final_url": last["final_url"],
         "status": last["status"],
         "text_preview": combined_text,
-        "truncated": text_truncated,
+        "text_truncated": text_truncated,
+        "tables_truncated": tables_truncated,
+        "total_rows_fetched": total_rows_fetched,
+        "returned_rows": returned_rows,
+        "truncated": text_truncated or tables_truncated,
         "alerts": merged_alerts[:15],
         "tables": merged_tables,
         "links": merged_links,
@@ -516,7 +630,8 @@ async def request_page(
         "pagination_links": last["pagination_links"],
         "next_url": remaining_next,
         "has_more": bool(remaining_next),
-        "pages_fetched": len(pages),
+        "pages_fetched": pages_fetched,
+        "stop_reason": stop_reason,
         "cookies_sent": list(dict.fromkeys(c for p in pages for c in (p.get("cookies_sent") or []))),
         "cookies_received": list(dict.fromkeys(c for p in pages for c in (p.get("cookies_received") or []))),
         "auth_required_suspected": any(p.get("auth_required_suspected") for p in pages),

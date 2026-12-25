@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 import email.utils
+import heapq
 from html.parser import HTMLParser
 import re
 from typing import Any
@@ -228,6 +229,9 @@ class _HTMLMailExtractor(HTMLParser):
         self._page_lines: list[str] = []
 
     def handle_starttag(self, tag: str, attrs_list: list[tuple[str, str | None]]) -> None:
+        if "@" in tag:
+            self.handle_data(self.get_starttag_text() or f"<{tag}>")
+            return
         tag = tag.lower()
         attrs = {k.lower(): ("" if v is None else nfc(v)) for k, v in attrs_list if k}
         is_void = tag in _VOID_TAGS
@@ -375,6 +379,20 @@ class _HTMLMailExtractor(HTMLParser):
         body_lines: list[str] = []
         found: list[dict[str, Any]] = []
         seen_header = False
+
+        def _flush() -> None:
+            nonlocal cur, body_lines
+            if cur and (
+                cur.get("message_id")
+                or cur.get("in_reply_to")
+                or cur.get("references")
+                or (cur.get("subject") and (cur.get("from") or cur.get("date")))
+            ):
+                cur["body"] = "\n".join(body_lines).strip()
+                found.append(cur)
+            cur = {}
+            body_lines = []
+
         for raw_line in text.splitlines():
             line = raw_line.strip()
             if not line:
@@ -384,19 +402,84 @@ class _HTMLMailExtractor(HTMLParser):
                 key = m.group(1).lower().replace("-", "_")
                 if key == "sender":
                     key = "from"
-                if key == "message_id" and cur.get("message_id"):
-                    cur["body"] = "\n".join(body_lines).strip()
-                    found.append(cur)
-                    cur = {}
-                    body_lines = []
+                if cur and (body_lines or key in cur):
+                    _flush()
                 cur[key] = m.group(2).strip()
                 seen_header = True
             elif seen_header:
                 body_lines.append(line)
-        if cur and (cur.get("message_id") or cur.get("in_reply_to")):
-            cur["body"] = "\n".join(body_lines).strip()
-            found.append(cur)
+        _flush()
         return found
+
+
+def _order_thread_messages(normalized: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Order thread deterministically: parent->child (In-Reply-To/References) + timestamp + appearance."""
+    n = len(normalized)
+    if n <= 1:
+        return list(normalized)
+
+    def _sort_key(idx: int) -> tuple[int, float, int]:
+        m = normalized[idx]
+        return (
+            0 if m["timestamp"] is not None else 1,
+            m["timestamp"] if m["timestamp"] is not None else 0.0,
+            m["_orig_index"],
+        )
+
+    id_to_idx: dict[str, int] = {}
+    for i, m in enumerate(normalized):
+        mid = m.get("message_id")
+        if mid and mid not in id_to_idx:
+            id_to_idx[mid] = i
+
+    adj: list[set[int]] = [set() for _ in range(n)]
+    indegree = [0] * n
+
+    def _add_edge(parent: int, child: int) -> None:
+        if parent == child or child in adj[parent]:
+            return
+        # Respect explicit timestamps if both messages have valid timestamps contradicting the link.
+        p_ts = normalized[parent]["timestamp"]
+        c_ts = normalized[child]["timestamp"]
+        if p_ts is not None and c_ts is not None and p_ts > c_ts:
+            return
+        adj[parent].add(child)
+        indegree[child] += 1
+
+    for i, m in enumerate(normalized):
+        parent_id = m.get("in_reply_to")
+        if parent_id and parent_id in id_to_idx:
+            _add_edge(id_to_idx[parent_id], i)
+        refs = [r for r in (m.get("references") or []) if r in id_to_idx]
+        for prev_ref, next_ref in zip(refs, refs[1:]):
+            _add_edge(id_to_idx[prev_ref], id_to_idx[next_ref])
+        if refs and (not parent_id or parent_id not in id_to_idx):
+            _add_edge(id_to_idx[refs[-1]], i)
+
+    heap: list[tuple[tuple[int, float, int], int]] = [
+        (_sort_key(i), i) for i in range(n) if indegree[i] == 0
+    ]
+    heapq.heapify(heap)
+    ordered_indices: list[int] = []
+    visited: set[int] = set()
+
+    while heap:
+        _, u = heapq.heappop(heap)
+        if u in visited:
+            continue
+        visited.add(u)
+        ordered_indices.append(u)
+        for v in adj[u]:
+            indegree[v] -= 1
+            if indegree[v] == 0 and v not in visited:
+                heapq.heappush(heap, (_sort_key(v), v))
+
+    if len(ordered_indices) < n:
+        remaining = [i for i in range(n) if i not in visited]
+        remaining.sort(key=_sort_key)
+        ordered_indices.extend(remaining)
+
+    return [normalized[i] for i in ordered_indices]
 
 
 def build_thread_summary(raw_messages: list[dict[str, Any]]) -> dict[str, Any] | None:
@@ -410,13 +493,7 @@ def build_thread_summary(raw_messages: list[dict[str, Any]]) -> dict[str, Any] |
     if not normalized:
         return None
 
-    normalized.sort(
-        key=lambda m: (
-            0 if m["timestamp"] is not None else 1,
-            m["timestamp"] if m["timestamp"] is not None else 0.0,
-            m["_orig_index"],
-        )
-    )
+    normalized = _order_thread_messages(normalized)
 
     messages: list[dict[str, Any]] = []
     amendment_messages: list[dict[str, Any]] = []

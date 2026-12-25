@@ -588,4 +588,259 @@ async def test_pagination_stops_on_no_new_content_and_json_mail_thread_amendment
     assert mt["reply_headers"]["references"] == "<a@mail.local> <b@mail.local>"
 
 
+async def test_pagination_merges_30_rows_across_3_pages_in_compact_mode(make_ctx):
+    def make_table_page(page_num: int, has_next: bool) -> bytes:
+        rows = "".join(
+            f"<tr><td>R{(page_num - 1) * 10 + i}</td><td>Val{i}</td></tr>"
+            for i in range(1, 11)
+        )
+        nxt = f'<a href="/rows?page={page_num + 1}">Trang sau</a>' if has_next else ""
+        return f"<html><body><table><tr><th>ID</th><th>Name</th></tr>{rows}</table>{nxt}</body></html>".encode("utf-8")
+
+    def handler(req):
+        if req["target"] == "/rows":
+            return 200, [("Content-Type", "text/html; charset=utf-8")], make_table_page(1, True)
+        if req["target"] == "/rows?page=2":
+            return 200, [("Content-Type", "text/html; charset=utf-8")], make_table_page(2, True)
+        if req["target"] == "/rows?page=3":
+            return 200, [("Content-Type", "text/html; charset=utf-8")], make_table_page(3, False)
+        raise AssertionError(req)
+
+    ctx = make_ctx(handler)
+    res = await request_page(
+        ctx,
+        "http://shop.local/rows",
+        allowed_hosts=["shop.local"],
+        detail="compact",
+        follow_pagination=True,
+        max_pages=3,
+    )
+    assert res["ok"] is True
+    assert res["pages_fetched"] == 3
+    assert len(res["tables"]) == 1
+    assert len(res["tables"][0]["rows"]) == 30
+    assert res["tables"][0]["rows"][0] == ["R1", "Val1"]
+    assert res["tables"][0]["rows"][-1] == ["R30", "Val10"]
+    assert res["tables"][0]["truncated"] is False
+    assert res["total_rows_fetched"] == 30
+    assert res["returned_rows"] == 30
+    assert res["tables_truncated"] is False
+    assert res["stop_reason"] == "no_next_link"
+    assert res["next_url"] is None
+
+
+async def test_pagination_water_filling_preserves_short_pages_when_exceeding_ceiling(make_ctx):
+    p1_huge = "A" * 35_000
+    p1_20k = "X" * 20_000
+    p2_exact = "B" * 490 + "END_PAGE_2"
+    p3_exact = "C" * 490 + "END_PAGE_3"
+    assert len(p2_exact) == 500 and len(p3_exact) == 500
+
+    def handler(req):
+        if req["target"] == "/big":
+            return 200, [
+                ("Content-Type", "text/plain; charset=utf-8"),
+                ("Link", '</big?page=2>; rel="next"'),
+            ], p1_huge.encode("utf-8")
+        if req["target"] == "/big?page=2":
+            return 200, [
+                ("Content-Type", "text/plain; charset=utf-8"),
+                ("Link", '</big?page=3>; rel="next"'),
+            ], p2_exact.encode("utf-8")
+        if req["target"] == "/big?page=3":
+            return 200, [("Content-Type", "text/plain; charset=utf-8")], p3_exact.encode("utf-8")
+        if req["target"] == "/skew":
+            return 200, [
+                ("Content-Type", "text/plain; charset=utf-8"),
+                ("Link", '</skew?page=2>; rel="next"'),
+            ], p1_20k.encode("utf-8")
+        if req["target"] == "/skew?page=2":
+            return 200, [
+                ("Content-Type", "text/plain; charset=utf-8"),
+                ("Link", '</skew?page=3>; rel="next"'),
+            ], p2_exact.encode("utf-8")
+        if req["target"] == "/skew?page=3":
+            return 200, [("Content-Type", "text/plain; charset=utf-8")], p3_exact.encode("utf-8")
+        raise AssertionError(req)
+
+    ctx = make_ctx(handler)
+    # Case A: total exceeds hard 32,000 ceiling (max_chars=12000 * 3 -> capped at 32000)
+    r_ceil = await request_page(
+        ctx,
+        "http://shop.local/big",
+        allowed_hosts=["shop.local"],
+        follow_pagination=True,
+        max_pages=3,
+        max_chars=12_000,
+    )
+    assert r_ceil["ok"] is True
+    assert r_ceil["pages_fetched"] == 3
+    assert r_ceil["text_truncated"] is True
+    assert len(r_ceil["text_preview"]) == 32_000
+    assert f"[Page 2] {p2_exact}" in r_ceil["text_preview"]
+    assert f"[Page 3] {p3_exact}" in r_ceil["text_preview"]
+    p1_segment = r_ceil["text_preview"].split("\n\n[Page 2] ")[0]
+    assert len(p1_segment) > 30_000
+
+    # Case B: total (21,000) exceeds effective_max_chars (4000 * 3 = 12,000)
+    r_skew = await request_page(
+        ctx,
+        "http://shop.local/skew",
+        allowed_hosts=["shop.local"],
+        follow_pagination=True,
+        max_pages=3,
+        max_chars=4000,
+    )
+    assert r_skew["ok"] is True
+    assert r_skew["text_truncated"] is True
+    assert len(r_skew["text_preview"]) == 12_000
+    assert f"[Page 2] {p2_exact}" in r_skew["text_preview"]
+    assert f"[Page 3] {p3_exact}" in r_skew["text_preview"]
+    p1_skew_seg = r_skew["text_preview"].split("\n\n[Page 2] ")[0]
+    assert len(p1_skew_seg) > 10_000
+
+
+async def test_pagination_keeps_100_percent_when_under_effective_max_chars(make_ctx):
+    p1 = "P1_" + ("a" * 2400) + "_TAIL1"
+    p2 = "P2_" + ("b" * 2400) + "_TAIL2"
+    p3 = "P3_" + ("c" * 2400) + "_TAIL3"
+
+    def handler(req):
+        if req["target"] == "/fit":
+            return 200, [("Content-Type", "text/plain"), ("Link", '</fit?page=2>; rel="next"')], p1.encode()
+        if req["target"] == "/fit?page=2":
+            return 200, [("Content-Type", "text/plain"), ("Link", '</fit?page=3>; rel="next"')], p2.encode()
+        if req["target"] == "/fit?page=3":
+            return 200, [("Content-Type", "text/plain")], p3.encode()
+        raise AssertionError(req)
+
+    ctx = make_ctx(handler)
+    # 3 * ~2409 chars = ~7258 < effective_max_chars (4000 * 3 = 12000)
+    res = await request_page(
+        ctx,
+        "http://shop.local/fit",
+        allowed_hosts=["shop.local"],
+        follow_pagination=True,
+        max_pages=3,
+        max_chars=4000,
+    )
+    assert res["ok"] is True
+    assert res["pages_fetched"] == 3
+    assert res["text_truncated"] is False
+    assert res["truncated"] is False
+    assert res["text_preview"] == f"[Page 1] {p1}\n\n[Page 2] {p2}\n\n[Page 3] {p3}"
+
+
+async def test_pagination_metadata_next_url_and_stop_reason_when_max_pages_reached(make_ctx):
+    def handler(req):
+        pages_map = {
+            "/items": (b"<p>Item 1</p>", '</items?page=2>; rel="next"'),
+            "/items?page=2": (b"<p>Item 2</p>", '</items?page=3>; rel="next"'),
+            "/items?page=3": (b"<p>Item 3</p>", '</items?page=4>; rel="next"'),
+            "/items?page=4": (b"<p>Item 4</p>", None),
+        }
+        body, link = pages_map[req["target"]]
+        hdrs = [("Content-Type", "text/html; charset=utf-8")]
+        if link:
+            hdrs.append(("Link", link))
+        return 200, hdrs, body
+
+    ctx = make_ctx(handler)
+    r_capped = await request_page(
+        ctx,
+        "http://shop.local/items",
+        allowed_hosts=["shop.local"],
+        follow_pagination=True,
+        max_pages=3,
+    )
+    assert r_capped["ok"] is True
+    assert r_capped["pages_fetched"] == 3
+    assert r_capped["stop_reason"] == "max_pages_reached"
+    assert r_capped["next_url"] == "http://shop.local/items?page=4"
+    assert r_capped["has_more"] is True
+
+    r_all = await request_page(
+        ctx,
+        "http://shop.local/items",
+        allowed_hosts=["shop.local"],
+        follow_pagination=True,
+        max_pages=5,
+    )
+    assert r_all["ok"] is True
+    assert r_all["pages_fetched"] == 4
+    assert r_all["stop_reason"] == "no_next_link"
+    assert r_all["next_url"] is None
+    assert r_all["has_more"] is False
+
+
+async def test_email_thread_orders_newest_first_without_timestamps_via_in_reply_to(make_ctx):
+    # Webmail displays newest-first and dates are non-standard relative labels (unparseable timestamps)
+    html = (
+        "<html><body>"
+        '<article class="mail-message" data-message-id="<m3@mail.local>" data-in-reply-to="<m2@mail.local>">'
+        '<h3 class="subject">Re: Đính chính đơn hàng</h3>'
+        '<span class="date">14:30 hôm nay</span>'
+        '<div class="mail-text">Đính chính tổng tiền thành 500k.</div>'
+        "</article>"
+        '<article class="mail-message" data-message-id="<m2@mail.local>" data-in-reply-to="<m1@mail.local>">'
+        '<h3 class="subject">Re: Đơn hàng</h3>'
+        '<span class="date">10:00 hôm nay</span>'
+        '<div class="mail-text">Cho tôi hỏi lại tổng tiền.</div>'
+        "</article>"
+        '<article class="mail-message" data-message-id="<m1@mail.local>">'
+        '<h3 class="subject">Đơn hàng</h3>'
+        '<span class="date">Hôm qua</span>'
+        '<div class="mail-text">Tổng tiền ban đầu 400k.</div>'
+        "</article>"
+        "</body></html>"
+    ).encode("utf-8")
+
+    ctx = make_ctx(lambda req: (200, [("Content-Type", "text/html; charset=utf-8")], html))
+    res = await request_page(ctx, "http://mail.local/thread/newest-first", allowed_hosts=["mail.local"])
+    assert res["ok"] is True
+    mt = res["mail_thread"]
+    assert [m["message_id"] for m in mt["messages"]] == [
+        "<m1@mail.local>",
+        "<m2@mail.local>",
+        "<m3@mail.local>",
+    ]
+    assert mt["latest_message_id"] == "<m3@mail.local>"
+    assert mt["reply_headers"]["in_reply_to"] == "<m3@mail.local>"
+    assert mt["has_amendment"] is True
+
+
+async def test_email_fallback_plain_text_splits_when_from_precedes_message_id(make_ctx):
+    plain_html = (
+        "<html><body><pre>"
+        "From: a@mail.local\n"
+        "Date: Sun, 01 Mar 2026 09:00:00 +0000\n"
+        "Subject: Quote #9\n"
+        "Message-ID: <p1@mail.local>\n"
+        "Initial quote 100.\n\n"
+        "From: b@mail.local\n"
+        "Date: Sun, 01 Mar 2026 11:00:00 +0000\n"
+        "Subject: Re: Quote #9\n"
+        "In-Reply-To: <p1@mail.local>\n"
+        "Message-ID: <p2@mail.local>\n"
+        "Đính chính giá mới 120.\n"
+        "</pre></body></html>"
+    ).encode("utf-8")
+
+    ctx = make_ctx(lambda req: (200, [("Content-Type", "text/html; charset=utf-8")], plain_html))
+    res = await request_page(ctx, "http://mail.local/plain/9", allowed_hosts=["mail.local"])
+    assert res["ok"] is True
+    mt = res["mail_thread"]
+    assert mt["message_count"] == 2
+    assert mt["messages"][0]["sender"] == "a@mail.local"
+    assert mt["messages"][0]["message_id"] == "<p1@mail.local>"
+    assert mt["messages"][0]["body_preview"] == "Initial quote 100."
+    assert mt["messages"][1]["sender"] == "b@mail.local"
+    assert mt["messages"][1]["subject"] == "Re: Quote #9"
+    assert mt["messages"][1]["message_id"] == "<p2@mail.local>"
+    assert mt["messages"][1]["is_amendment"] is True
+    assert "Đính chính giá mới 120." in mt["messages"][1]["body_preview"]
+
+
+
+
 

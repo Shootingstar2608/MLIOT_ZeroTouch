@@ -215,3 +215,39 @@ async def test_relative_url_ooxml_saved_path_and_allowlist_blocking(make_ctx):
     assert r_blk.ok is False
     assert isinstance(r_blk.error, ToolError)
     assert r_blk.error.code == "WEB_ALLOWLIST_BLOCKED"
+
+
+async def test_attachment_saved_path_preserves_extension_when_url_has_no_extension(make_ctx):
+    xlsx_bytes = _make_ooxml("xlsx")
+    png_bytes = _make_png(64, 64)
+    csv_bytes = "col1,col2\n1,2\n".encode("utf-8")
+
+    def handler(req):
+        if req["target"] == "/attachments/download?id=42":
+            return 200, [
+                ("Content-Type", "application/octet-stream"),
+                ("Content-Disposition", "attachment; filename*=UTF-8''b%C3%A1o-c%C3%A1o.xlsx"),
+            ], xlsx_bytes
+        if req["target"] == "/attachments/download?id=43":
+            return 200, [("Content-Type", "application/octet-stream")], png_bytes
+        if req["target"] == "/attachments/download?id=44":
+            return 200, [
+                ("Content-Type", "text/plain"),
+                ("Content-Disposition", 'attachment; filename="bang-gia.csv"'),
+            ], csv_bytes
+        raise AssertionError(req)
+
+    ctx = make_ctx(handler)
+    r_xlsx = await read_attachment(ctx, "http://mail.local/attachments/download?id=42", allowed_hosts=["mail.local"])
+    assert r_xlsx["ok"] is True
+    assert r_xlsx["saved_path"].endswith(".xlsx")
+    assert Path(r_xlsx["saved_path"]).read_bytes() == xlsx_bytes
+
+    r_png = await read_attachment(ctx, "http://mail.local/attachments/download?id=43", allowed_hosts=["mail.local"])
+    assert r_png["ok"] is True
+    assert r_png["saved_path"].endswith(".png")
+
+    r_csv = await read_attachment(ctx, "http://mail.local/attachments/download?id=44", allowed_hosts=["mail.local"])
+    assert r_csv["ok"] is True
+    assert r_csv["saved_path"].endswith(".csv")
+
