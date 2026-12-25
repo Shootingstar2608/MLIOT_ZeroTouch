@@ -143,7 +143,8 @@ def build_tools(ctx: ToolContext) -> list[ToolSpec]:
             "preserves hidden/CSRF and readonly fields per HTML rules, merges caller fields, "
             "submits once, and returns only observed response details (alerts, invalid_fields, "
             "status, outcome_observed). Do not assume success from HTTP 200; verify saved state "
-            "before retrying to avoid duplicate writes.",
+            "before retrying to avoid duplicate writes. If multiple forms match, inspect form hints "
+            "and select one with form_index, form_id, or action_contains. All supplied selectors must match.",
             submit_form_schema,
             handle_submit_form,
             timeout_sec=40.0,
