@@ -10,7 +10,7 @@ from openai import AsyncOpenAI
 from .budget import TaskBudget
 from .config import ALLOWED_MODELS, AgentSettings
 from .contracts import ImageInput, ImageResult, ModelProtocolError
-from .trajectory import Trajectoryz
+from .trajectory import Trajectory
 
 @dataclass(frozen=True, slots=True)
 class Completion:
