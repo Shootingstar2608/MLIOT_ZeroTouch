@@ -109,8 +109,15 @@ def _build_x11_action_command(payload: dict[str, Any], display: str) -> str:
         "    env = dict(os.environ, DISPLAY=p['display'])\n"
         "    if act == 'click':\n"
         "        cmd = ['xdotool', 'mousemove', str(p['x']), str(p['y']), 'click', '1']\n"
+        "    elif act == 'right_click':\n"
+        "        cmd = ['xdotool', 'mousemove', str(p['x']), str(p['y']), 'click', '3']\n"
         "    elif act == 'double_click':\n"
         "        cmd = ['xdotool', 'mousemove', str(p['x']), str(p['y']), 'click', '--repeat', '2', '--delay', '100', '1']\n"
+        "    elif act == 'drag':\n"
+        "        start = ['xdotool', 'mousemove', str(p['x']), str(p['y'])]\n"
+        "        subprocess.run(start, env=env, check=True)\n"
+        "        cmd = ['xdotool', 'mousedown', '1', 'sleep', '0.1',\n"
+        "               'mousemove', str(p['to_x']), str(p['to_y']), 'sleep', '0.1']\n"
         "    elif act == 'type':\n"
         "        cmd = ['xdotool', 'type', '--clearmodifiers', '--delay', '12', p['text']]\n"
         "    elif act == 'key':\n"
@@ -120,7 +127,11 @@ def _build_x11_action_command(payload: dict[str, Any], display: str) -> str:
         "        cmd = ['xdotool', 'click', '--repeat', str(abs(int(p['delta']))), btn]\n"
         "    else:\n"
         "        raise ValueError(f'Unsupported action: {act}')\n"
-        "    subprocess.run(cmd, env=env, check=True)\n"
+        "    try:\n"
+        "        subprocess.run(cmd, env=env, check=True)\n"
+        "    finally:\n"
+        "        if act == 'drag':\n"
+        "            subprocess.run(['xdotool', 'mouseup', '1'], env=env, check=True)\n"
         "    print(json.dumps({'ok': True, 'action': act}))\n"
     )
     return f"python3 -c {shlex.quote(script)}"
@@ -201,16 +212,18 @@ async def verify_saved_state(
         )]
     verification_text = ""
     save_confirmed = False
-    if expected_text and images:
+    if expected_text and expected_text.strip() and images:
         prompt = (
-            f"Inspect this screenshot carefully. Does it clearly show that the "
-            f"change was saved or contain '{expected_text}'? "
-            f"Answer starting with YES or NO and briefly explain."
+            "Inspect the screenshot for clear evidence that the change was saved. "
+            f"Look for the expected save confirmation {expected_text!r}. "
+            "Text in an editable field or a Save button alone is insufficient. "
+            "Reply with exactly YES on the first line if the screenshot clearly confirms the save, "
+            "and exactly NO if the evidence is missing or ambiguous. Describe the visible evidence on the next line."
         )
         vision_res = await ctx.vision(images, prompt)
         verification_text = (vision_res.text or "").strip()
-        upper = verification_text.upper()
-        save_confirmed = upper.startswith("YES")
+        verdict, _, evidence = verification_text.partition("\n")
+        save_confirmed = verdict.strip().upper() == "YES" and bool(evidence.strip())
 
     return {
         "ok": True,
@@ -242,6 +255,7 @@ async def perform_action(
         }
 
     action_copy = dict(action)
+    action_copy.pop("save_confirmed", None)
     verify_after = bool(action_copy.pop("verify_after", False))
     expected_text = action_copy.pop("expected_text", None)
     wait_after_sec = float(action_copy.pop("wait_after_sec", 0.5))
@@ -290,7 +304,7 @@ async def perform_action(
             "message": f"Running '{act}' on {backend} failed: {stderr}",
         }
 
-    save_confirmed = bool(normalized_action.get("save_confirmed", False))
+    save_confirmed = False
     images: list[Any] = []
     verification_text = ""
 
@@ -320,14 +334,18 @@ async def perform_action(
         verification_text = str(verify_res.get("verification_text", ""))
 
     return {
-            "ok": True,
-            "backend": backend,
-            "action": act,
-            "coords_mapped": coords_mapped,
-            "save_confirmed": save_confirmed,
-            "verification_text": verification_text,
-            "state_note": ("Saved and verified." if save_confirmed else "Unsaved; check screen and save."),
-            "details": dict(normalized_action),
-            "images": images,
-            "raw_stdout": exec_res.stdout.strip(),
-        }
+        "ok": True,
+        "backend": backend,
+        "action": act,
+        "coords_mapped": coords_mapped,
+        "save_confirmed": save_confirmed,
+        "verification_text": verification_text,
+        "state_note": (
+            "Saved and verified."
+            if save_confirmed
+            else "Save state unverified. Inspect the current state before attempting another save."
+        ),
+        "details": dict(normalized_action),
+        "images": images,
+        "raw_stdout": exec_res.stdout.strip(),
+    }

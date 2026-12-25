@@ -68,12 +68,14 @@ async def test_perform_action_tool_handler_success_and_failure():
 
     res = await tool.handler({
         "backend": "gui_http",
-        "action": {"type": "click", "x": 100, "y": 200},
+        "action": {"type": "click", "x": 100, "y": 200, "save_confirmed": True},
     })
     assert res.ok is True
     assert res.error is None
     assert res.data["backend"] == "gui_http"
     assert res.data["save_confirmed"] is False
+    assert "save_confirmed" not in res.data["details"]
+    assert "save_confirmed" not in ctx.commands[0]
 
     bad = await tool.handler({
         "backend": "x11",

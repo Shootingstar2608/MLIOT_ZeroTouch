@@ -103,7 +103,7 @@ def build_tools(ctx: ToolContext) -> list[ToolSpec]:
                 "Execute a GUI input action ('click', 'double_click', 'right_click', "
                 "'drag', 'type', 'key', 'scroll', 'wait') on backend 'x11' or 'gui_http'. "
                 "Supports optional src_size/dst_size/crop_offset for coordinate mapping. "
-                "Reports save_confirmed=False when the save state has not been verified."
+                "Use verify_after with expected_text to check for visible confirmation of a save."
             ),
             parameters={
                 "type": "object",
@@ -146,7 +146,10 @@ def build_tools(ctx: ToolContext) -> list[ToolSpec]:
                                 "minItems": 2,
                                 "maxItems": 2,
                             },
-                            "save_confirmed": {"type": "boolean"},
+                            "save_confirmed": {
+                                "type": "boolean",
+                                "description": "Deprecated input. The result uses post-action visual verification.",
+                            },
                             "verify_after": {"type": "boolean"},
                             "expected_text": {"type": "string"},
                             "wait_after_sec": {"type": "number", "minimum": 0},

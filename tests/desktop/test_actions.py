@@ -1,4 +1,10 @@
+import os
+import shlex
+import subprocess
+import sys
+
 import pytest
+
 from team_agent.contracts import ExecResult, ImageInput, ImageResult
 from team_agent.desktop.actions import perform_action
 
@@ -34,7 +40,7 @@ async def test_type_vietnamese_not_confirmed_saved():
     assert res["ok"] is True
     assert res["action"] == "type"
     assert res["save_confirmed"] is False
-    assert "Unsaved" in res["state_note"]
+    assert "unverified" in res["state_note"]
     assert res["details"]["text"] == "Nguyễn Văn Á — Hóa đơn tháng 12"
 
 
@@ -100,9 +106,45 @@ async def test_invalid_params_rejected():
     assert res["ok"] is False
     assert res["error_code"] == "invalid_params"
 
+@pytest.fixture
+def x11_script_runtime(tmp_path):
+    trace = tmp_path / "xdotool.log"
+    xdotool = tmp_path / "xdotool"
+    xdotool.write_text(
+        '#!/bin/sh\n'
+        'printf "%s\\n" "$DISPLAY $*" >> "$XDOTOOL_TRACE"\n'
+        'if [ "$FAIL_DRAG" = 1 ] && [ "$1" = mousedown ]; then exit 1; fi\n',
+        encoding="utf-8",
+    )
+    xdotool.chmod(0o755)
+
+    class ScriptContext(FakeToolContext):
+        fail_drag = False
+
+        async def exec(self, command: str, timeout_sec: float = 30.0) -> ExecResult:
+            self.commands.append(command)
+            argv = shlex.split(command)
+            assert argv[:2] == ["python3", "-c"]
+            result = subprocess.run(
+                [sys.executable, *argv[1:]],
+                env={
+                    **os.environ,
+                    "PATH": os.pathsep.join((str(tmp_path), os.environ.get("PATH", ""))),
+                    "XDOTOOL_TRACE": str(trace),
+                    "FAIL_DRAG": "1" if self.fail_drag else "0",
+                },
+                capture_output=True,
+                text=True,
+                timeout=timeout_sec,
+            )
+            return ExecResult(result.returncode, result.stdout, result.stderr)
+
+    return ScriptContext(ExecResult(exit_code=0)), trace
+
+
 @pytest.mark.asyncio
-async def test_right_click_x11():
-    ctx = FakeToolContext(ExecResult(exit_code=0, stdout='{"ok": true, "action": "right_click"}'))
+async def test_right_click_x11(x11_script_runtime):
+    ctx, trace = x11_script_runtime
     res = await perform_action(
         ctx,
         backend="x11",
@@ -112,13 +154,12 @@ async def test_right_click_x11():
     assert res["ok"] is True
     assert res["action"] == "right_click"
     assert res["coords_mapped"] is False
-    assert "click" in ctx.commands[0]   
-    assert "3" in ctx.commands[0]
+    assert trace.read_text(encoding="utf-8").splitlines() == [":99 mousemove 150 250 click 3"]
 
 
 @pytest.mark.asyncio
-async def test_drag_with_coordinate_mapping():
-    ctx = FakeToolContext(ExecResult(exit_code=0, stdout='{"ok": true, "action": "drag"}'))
+async def test_drag_with_coordinate_mapping(x11_script_runtime):
+    ctx, trace = x11_script_runtime
     res = await perform_action(
         ctx,
         backend="x11",
@@ -142,6 +183,26 @@ async def test_drag_with_coordinate_mapping():
     assert res["details"]["y"] == 150
     assert res["details"]["to_x"] == 500
     assert res["details"]["to_y"] == 350
+    assert trace.read_text(encoding="utf-8").splitlines() == [
+        ":99 mousemove 300 150",
+        ":99 mousedown 1 sleep 0.1 mousemove 500 350 sleep 0.1",
+        ":99 mouseup 1",
+    ]
+
+
+@pytest.mark.asyncio
+async def test_drag_releases_button_when_movement_fails(x11_script_runtime):
+    ctx, trace = x11_script_runtime
+    ctx.fail_drag = True
+    res = await perform_action(
+        ctx,
+        backend="x11",
+        action={"type": "drag", "x": 10, "y": 20, "to_x": 100, "to_y": 200},
+    )
+
+    assert res["ok"] is False
+    assert res["error_code"] == "action_failed"
+    assert trace.read_text(encoding="utf-8").splitlines()[-1] == ":99 mouseup 1"
 
 
 @pytest.mark.asyncio
@@ -161,7 +222,7 @@ class SequenceFakeToolContext:
     def __init__(
         self,
         results: list[ExecResult],
-        vision_text: str = "YES, the form shows Saved.",
+        vision_text: str = "YES\nThe form shows Saved.",
         remaining: float = 60.0,
     ) -> None:
         self._results = list(results)
@@ -194,7 +255,7 @@ async def test_gui_save_flow_verified_success():
             ExecResult(exit_code=0, stdout=""),                                 # wait_after
             ExecResult(exit_code=0, stdout=fake_shot),                          # screenshot xác minh
         ],
-        vision_text="YES, banner says 'Đã lưu thành công'.",
+        vision_text="YES\nThe banner says 'Đã lưu thành công'.",
     )
 
     step1 = await perform_action(
@@ -233,7 +294,7 @@ async def test_gui_save_flow_unconfirmed_when_vision_says_no():
             ExecResult(exit_code=0, stdout=""),
             ExecResult(exit_code=0, stdout=fake_shot),
         ],
-        vision_text="NO, the save button is still disabled.",
+        vision_text="NO\nThe save button is still disabled.",
     )
 
     res = await perform_action(
@@ -249,10 +310,15 @@ async def test_gui_save_flow_unconfirmed_when_vision_says_no():
     )
     assert res["ok"] is True
     assert res["save_confirmed"] is False
-    assert "Unsaved" in res["state_note"]
+    assert "unverified" in res["state_note"]
 
 @pytest.mark.asyncio
-async def test_gui_save_flow_no_false_positive_on_negative_vision_text():
+@pytest.mark.parametrize("vision_text", [
+    "NO\nI do not see 'Đã lưu' anywhere on the screen.",
+    "YES, the draft is visible, but the app still shows unsaved changes.",
+    "YES",
+])
+async def test_gui_save_flow_requires_an_affirmative_verdict_with_evidence(vision_text):
     fake_shot = (
         '{"mime_type": "image/png", "width": 1280, "height": 720, "data_base64": "iVBORw0KGgo="}'
     )
@@ -262,7 +328,7 @@ async def test_gui_save_flow_no_false_positive_on_negative_vision_text():
             ExecResult(exit_code=0, stdout=""),
             ExecResult(exit_code=0, stdout=fake_shot),
         ],
-        vision_text="NO, I do not see 'Đã lưu' anywhere on the screen.",
+        vision_text=vision_text,
     )
 
     res = await perform_action(
@@ -278,4 +344,4 @@ async def test_gui_save_flow_no_false_positive_on_negative_vision_text():
     )
     assert res["ok"] is True
     assert res["save_confirmed"] is False
-    assert "Unsaved" in res["state_note"]
+    assert "unverified" in res["state_note"]
