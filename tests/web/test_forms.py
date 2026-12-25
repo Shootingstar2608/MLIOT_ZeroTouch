@@ -267,3 +267,70 @@ async def test_submit_form_allows_identical_duplicate_buttons_and_ignores_disabl
     assert r2["ok"] is True and r2["submitted_url"] == "http://shop.local/save"
 
 
+async def test_submit_form_preserves_in_reply_to_and_references_per_rfc5322(make_ctx):
+    reply_html = (
+        '<form action="/mail/send" method="post">'
+        '<input type="hidden" name="in_reply_to" value="<msg-2@mail.local>">'
+        '<input type="hidden" name="references" value="<msg-1@mail.local> <msg-2@mail.local>">'
+        '<input type="text" name="subject" value="Re: Báo giá #108">'
+        '<textarea name="body" required></textarea>'
+        '<button type="submit">Send</button></form>'
+    ).encode("utf-8")
+    no_reply_html = (
+        '<form action="/note" method="post"><input name="text"><button type="submit">Save</button></form>'
+    ).encode("utf-8")
+
+    captured: list[dict] = []
+
+    def handler(req):
+        if req["target"] == "/mail/reply":
+            return 200, [("Content-Type", "text/html; charset=utf-8")], reply_html
+        if req["target"] == "/note":
+            return 200, [("Content-Type", "text/html; charset=utf-8")], no_reply_html
+        captured.append(req)
+        return 200, [("Content-Type", "text/html; charset=utf-8")], b"<p>Sent</p>"
+
+    ctx = make_ctx(handler)
+    # 1. Passing empty string for in_reply_to/references must NOT wipe valid hidden values
+    r1 = await submit_form(
+        ctx,
+        "http://mail.local/mail/reply",
+        {"body": "Đã nhận bản đính chính.", "in_reply_to": "", "references": ""},
+        allowed_hosts=["mail.local"],
+    )
+    assert r1["ok"] is True
+    sent1 = dict(urllib.parse.parse_qsl(captured[0]["body"].decode("utf-8")))
+    assert sent1["in_reply_to"] == "<msg-2@mail.local>"
+    assert sent1["references"] == "<msg-1@mail.local> <msg-2@mail.local>"
+    assert r1["preserved_reply_headers"] == {
+        "in_reply_to": "<msg-2@mail.local>",
+        "references": "<msg-1@mail.local> <msg-2@mail.local>",
+    }
+
+    # 2. Explicit in_reply_to targets <msg-3@mail.local> and appends to references without duplicates
+    r2 = await submit_form(
+        ctx,
+        "http://mail.local/mail/reply",
+        {"body": "Xác nhận theo thư 3."},
+        in_reply_to="<msg-3@mail.local>",
+        allowed_hosts=["mail.local"],
+    )
+    assert r2["ok"] is True
+    sent2 = dict(urllib.parse.parse_qsl(captured[1]["body"].decode("utf-8")))
+    assert sent2["in_reply_to"] == "<msg-3@mail.local>"
+    assert sent2["references"] == "<msg-1@mail.local> <msg-2@mail.local> <msg-3@mail.local>"
+
+    # 3. Explicit in_reply_to on a form lacking an in_reply_to field fails without posting
+    r3 = await submit_form(
+        ctx,
+        "http://mail.local/note",
+        {"text": "hi"},
+        in_reply_to="<msg-3@mail.local>",
+        allowed_hosts=["mail.local"],
+    )
+    assert r3["ok"] is False
+    assert r3["error"]["code"] == "WEB_REPLY_FIELD_NOT_FOUND"
+    assert len(captured) == 2
+
+
+

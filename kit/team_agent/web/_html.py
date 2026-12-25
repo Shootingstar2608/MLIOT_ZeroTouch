@@ -23,9 +23,48 @@ _ALERT_CLASS_RE = re.compile(
     re.IGNORECASE,
 )
 _INVALID_CLASS_RE = re.compile(r"(?:^|\s)(?:is-invalid|invalid|field-error|input-error)(?:\s|$)", re.I)
-_NEXT_TEXT_RE = re.compile(r"^(?:next|tiếp|sau|›|»|→|>)$", re.I)
-_PREV_TEXT_RE = re.compile(r"^(?:prev|previous|trước|‹|«|←|<)$", re.I)
+_NEXT_TEXT_RE = re.compile(
+    r"^(?:(?:trang\s+sau|tiếp(?:\s+theo)?|sau|next(?:\s+page)?)(?:\s*[›»→>]+)?|[›»→>]+)$",
+    re.I,
+)
+_PREV_TEXT_RE = re.compile(
+    r"^(?:(?:[‹«←<]+\s*)?(?:trang\s+trước|trước|prev(?:ious)?(?:\s+page)?)|[‹«←<]+)$",
+    re.I,
+)
+_FIRST_TEXT_RE = re.compile(r"^(?:trang\s+đầu|đầu|first)$", re.I)
+_LAST_TEXT_RE = re.compile(r"^(?:trang\s+cuối|cuối|last)$", re.I)
+_PAGINATION_QUERY_KEYS = ("page", "p", "offset", "cursor", "after")
 _WS_RE = re.compile(r"[ \t\r\f\v]+")
+
+
+def _infer_pagination_from_query(page_url: str, href: str) -> str | None:
+    cur = urllib.parse.urlsplit(page_url)
+    nxt = urllib.parse.urlsplit(href)
+    if cur.netloc.lower() != nxt.netloc.lower() or (cur.path or "/") != (nxt.path or "/"):
+        return None
+    if not nxt.query:
+        return None
+    cur_q = dict(urllib.parse.parse_qsl(cur.query, keep_blank_values=True))
+    nxt_q = dict(urllib.parse.parse_qsl(nxt.query, keep_blank_values=True))
+    for key in ("page", "p"):
+        if key in nxt_q and nxt_q[key].isdigit():
+            nxt_num = int(nxt_q[key])
+            cur_num = int(cur_q[key]) if cur_q.get(key, "").isdigit() else 1
+            if nxt_num == cur_num + 1:
+                return "next"
+            if nxt_num == cur_num - 1 and cur_num > 1:
+                return "prev"
+    if "offset" in nxt_q and nxt_q["offset"].isdigit():
+        nxt_off = int(nxt_q["offset"])
+        cur_off = int(cur_q["offset"]) if cur_q.get("offset", "").isdigit() else 0
+        if nxt_off > cur_off:
+            return "next"
+        if nxt_off < cur_off:
+            return "prev"
+    for key in ("cursor", "after"):
+        if nxt_q.get(key) and nxt_q.get(key) != cur_q.get(key):
+            return "next"
+    return None
 
 
 def _clean(text: str) -> str:
@@ -140,6 +179,15 @@ class _PageParser(HTMLParser):
         if tag == "base" and not self._base_seen and "href" in attrs and attrs["href"].strip():
             self.base_url = urllib.parse.urljoin(self.page_url, attrs["href"].strip())
             self._base_seen = True
+            return
+
+        if tag == "link" and "href" in attrs and attrs["href"].strip():
+            rel_tokens = set(attrs.get("rel", "").lower().split())
+            for rel_key, kind in (("next", "next"), ("prev", "prev"), ("previous", "prev"), ("first", "first"), ("last", "last")):
+                if rel_key in rel_tokens:
+                    href = self._resolve_url(attrs["href"])
+                    if not any(p["kind"] == kind and p["href"] == href for p in self.pagination):
+                        self.pagination.append({"kind": kind, "text": rel_key, "href": href})
             return
 
         if tag == "title":
@@ -360,10 +408,19 @@ class _PageParser(HTMLParser):
                 entry["rel"] = rel
             self.links.append(entry)
             rel_tokens = set(rel.split())
+            kind: str | None = None
             if "next" in rel_tokens or _NEXT_TEXT_RE.match(text):
-                self.pagination.append({"kind": "next", "text": text[:40], "href": href})
-            elif "prev" in rel_tokens or _PREV_TEXT_RE.match(text):
-                self.pagination.append({"kind": "prev", "text": text[:40], "href": href})
+                kind = "next"
+            elif "prev" in rel_tokens or "previous" in rel_tokens or _PREV_TEXT_RE.match(text):
+                kind = "prev"
+            elif "first" in rel_tokens or _FIRST_TEXT_RE.match(text):
+                kind = "first"
+            elif "last" in rel_tokens or _LAST_TEXT_RE.match(text):
+                kind = "last"
+            else:
+                kind = _infer_pagination_from_query(self.page_url, href)
+            if kind and not any(p["kind"] == kind and p["href"] == href for p in self.pagination):
+                self.pagination.append({"kind": kind, "text": text[:40], "href": href})
             self._in_link = None
 
         if self._table_stack:

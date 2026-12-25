@@ -7,6 +7,7 @@ from typing import Any
 import urllib.parse
 
 from ..contracts import ToolContext
+from ._mail import format_message_id, parse_message_id_list
 from ._runner import nfc
 from .http_client import request_page
 
@@ -319,6 +320,94 @@ def _classify_observed_outcome(resp: dict[str, Any]) -> str:
     return "response_received_unverified"
 
 
+def _canonical_reply_field_kind(name: str) -> str | None:
+    norm = re.sub(r"[\s_-]+", "", (name or "").strip().lower())
+    if norm == "inreplyto":
+        return "in_reply_to"
+    if norm == "references":
+        return "references"
+    return None
+
+
+def _prepare_reply_fields(
+    form: dict[str, Any],
+    fields: dict[str, Any],
+    explicit_in_reply_to: str | None,
+) -> tuple[dict[str, Any], dict[str, str], dict[str, Any] | None]:
+    """Preserve valid hidden/visible in_reply_to & references and validate explicit in_reply_to."""
+    merged = dict(fields or {})
+    real_fields: dict[str, dict[str, Any]] = {}
+    for fld in form.get("fields", []):
+        if fld.get("disabled") or not fld.get("name"):
+            continue
+        kind = _canonical_reply_field_kind(fld["name"])
+        if kind and kind not in real_fields:
+            real_fields[kind] = fld
+
+    if explicit_in_reply_to is not None:
+        raw_irt = nfc(str(explicit_in_reply_to).strip())
+        if not raw_irt or "\r" in raw_irt or "\n" in raw_irt:
+            return (
+                merged,
+                {},
+                _error_dict(
+                    "WEB_INVALID_IN_REPLY_TO",
+                    "Parameter 'in_reply_to' must be a non-empty single-line RFC 5322 Message-ID.",
+                    retryable=False,
+                ),
+            )
+        if "in_reply_to" not in real_fields:
+            return (
+                merged,
+                {},
+                _error_dict(
+                    "WEB_REPLY_FIELD_NOT_FOUND",
+                    "Form does not expose an enabled 'in_reply_to' field; inspect form hints before replying.",
+                    retryable=False,
+                ),
+            )
+        formatted_irt = format_message_id(raw_irt)
+        irt_name = real_fields["in_reply_to"]["name"]
+        for existing_key in list(merged):
+            if _canonical_reply_field_kind(str(existing_key)) == "in_reply_to" and existing_key != irt_name:
+                del merged[existing_key]
+        merged[irt_name] = formatted_irt
+
+    # Prevent accidental empty overwrite of valid form in_reply_to / references values.
+    resolved_reply: dict[str, str] = {}
+    for kind in ("in_reply_to", "references"):
+        fld = real_fields.get(kind)
+        if fld is None:
+            continue
+        fname = fld["name"]
+        form_default = nfc(str(fld.get("value") or "").strip())
+        caller_val = merged.get(fname)
+        if caller_val is None or (isinstance(caller_val, str) and not caller_val.strip()):
+            if form_default:
+                merged[fname] = form_default
+                resolved_reply[kind] = form_default
+        else:
+            val_str = nfc(str(caller_val).strip())
+            if kind == "in_reply_to":
+                val_str = format_message_id(val_str)
+                merged[fname] = val_str
+            resolved_reply[kind] = val_str
+
+    # Keep references consistent with in_reply_to per RFC 5322 when form has a references field.
+    if "references" in real_fields and resolved_reply.get("in_reply_to"):
+        ref_fname = real_fields["references"]["name"]
+        ref_tokens = parse_message_id_list(resolved_reply.get("references") or real_fields["references"].get("value"))
+        irt_tok = format_message_id(resolved_reply["in_reply_to"])
+        if irt_tok and irt_tok not in ref_tokens:
+            ref_tokens.append(irt_tok)
+        if ref_tokens:
+            ref_joined = " ".join(ref_tokens)
+            merged[ref_fname] = ref_joined
+            resolved_reply["references"] = ref_joined
+
+    return merged, resolved_reply, None
+
+
 async def submit_form(
     ctx: ToolContext,
     url: str,
@@ -328,6 +417,7 @@ async def submit_form(
     form_id: str | None = None,
     action_contains: str | None = None,
     submitter: str | None = None,
+    in_reply_to: str | None = None,
     session_id: str = "default",
     allowed_hosts: list[str] | None = None,
     max_chars: int = 4000,
@@ -375,8 +465,14 @@ async def submit_form(
             available_submitters=available_submitters,
         )
 
+    safe_fields, preserved_reply_headers, reply_err = _prepare_reply_fields(
+        form, fields or {}, in_reply_to
+    )
+    if reply_err is not None:
+        return reply_err
+
     entries, missing_required, skipped_disabled = _build_form_entries(
-        form, fields or {}, chosen_submitter
+        form, safe_fields, chosen_submitter
     )
     if missing_required:
         return _error_dict(
@@ -447,6 +543,7 @@ async def submit_form(
         "enctype": enctype,
         "submitted_fields": submitted_field_names,
         **({"skipped_disabled_fields": skipped_disabled} if skipped_disabled else {}),
+        **({"preserved_reply_headers": preserved_reply_headers} if preserved_reply_headers else {}),
         "final_url": resp["final_url"],
         "status": resp["status"],
         "title": resp["title"],

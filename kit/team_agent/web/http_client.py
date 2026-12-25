@@ -1,18 +1,28 @@
-"""Owner D: Container-side HTTP client with session cookies, allowlist, and HTML distillation."""
+"""Owner D: Container-side HTTP client with session cookies, allowlist, pagination, and mail threads."""
 from __future__ import annotations
 
 import base64
 from functools import lru_cache
+import hashlib
 import json
 from pathlib import Path
+import re
 from typing import Any
 import urllib.parse
 
 from ..contracts import ToolContext
 from ._html import distill_html
+from ._mail import (
+    build_thread_summary,
+    extract_mail_thread_from_html,
+    extract_mail_thread_from_json,
+)
 from ._runner import nfc, validate_url
 
 _ALLOWED_METHODS = frozenset({"GET", "POST", "PUT", "PATCH", "DELETE", "HEAD"})
+_LINK_ENTRY_RE = re.compile(r"<([^>]+)>([^<]*)")
+_REL_PARAM_RE = re.compile(r';\s*rel\s*=\s*(?:"([^"]+)"|([^;\s,]+))', re.IGNORECASE)
+_SUPPORTED_RELS = {"next": "next", "prev": "prev", "previous": "prev", "first": "first", "last": "last"}
 
 
 @lru_cache(maxsize=1)
@@ -83,39 +93,68 @@ def _encode_request_body(
     return None, content_type
 
 
-async def request_page(
+def parse_link_header(header_value: str | None, base_url: str) -> dict[str, str]:
+    """Parse RFC 8288 HTTP Link header into {next|prev|first|last: resolved_url}."""
+    if not header_value:
+        return {}
+    links: dict[str, str] = {}
+    for target_raw, params in _LINK_ENTRY_RE.findall(header_value):
+        target = target_raw.strip()
+        if not target:
+            continue
+        rel_match = _REL_PARAM_RE.search(params)
+        if not rel_match:
+            continue
+        rel_val = (rel_match.group(1) or rel_match.group(2) or "").lower()
+        for token in rel_val.split():
+            norm_rel = _SUPPORTED_RELS.get(token)
+            if norm_rel and norm_rel not in links:
+                links[norm_rel] = urllib.parse.urljoin(base_url, target)
+    return links
+
+
+def _merge_pagination_links(
+    link_header_map: dict[str, str],
+    html_pagination: list[dict[str, str]],
+) -> dict[str, str]:
+    merged: dict[str, str] = {}
+    for key in ("next", "prev", "first", "last"):
+        if key in link_header_map:
+            merged[key] = link_header_map[key]
+    for item in html_pagination:
+        kind = str(item.get("kind", "")).lower()
+        href = str(item.get("href", "")).strip()
+        if kind in {"next", "prev", "first", "last"} and href and kind not in merged:
+            merged[kind] = href
+    return merged
+
+
+def _canonical_url(url: str) -> str:
+    parsed, err = validate_url(url)
+    if not err and parsed is not None:
+        return str(parsed["canonical"])
+    return nfc(url.strip())
+
+
+def _content_fingerprint(page: dict[str, Any]) -> str:
+    payload = json.dumps(
+        {
+            "text": page.get("text_preview", ""),
+            "tables": page.get("tables", []),
+            "mail": page.get("mail_thread"),
+        },
+        ensure_ascii=False,
+        sort_keys=True,
+    ).encode("utf-8")
+    return hashlib.sha256(payload).hexdigest()
+
+
+async def _exec_runner(
     ctx: ToolContext,
-    url: str,
-    method: str = "GET",
-    form: dict | None = None,
+    spec: dict[str, Any],
     *,
-    headers: dict[str, str] | None = None,
-    json_body: Any = None,
-    body: str | bytes | None = None,
-    content_type: str | None = None,
-    session_id: str = "default",
-    allowed_hosts: list[str] | None = None,
-    max_redirects: int = 10,
-    max_bytes: int = 524_288,
-    max_chars: int = 4000,
-    detail: str = "compact",
-    timeout_sec: float = 20.0,
-    follow_redirects: bool = True,
-    include_raw_forms: bool = False,
+    requested_timeout: float,
 ) -> dict[str, Any]:
-    """Fetch a web page inside the task container with persistent session cookies and allowlist."""
-    norm_url = nfc(url) if isinstance(url, str) else ""
-    norm_method = (method or "GET").strip().upper()
-    if norm_method not in _ALLOWED_METHODS:
-        return _error_dict(
-            "WEB_INVALID_METHOD",
-            f"Unsupported HTTP method {norm_method!r}; use one of {sorted(_ALLOWED_METHODS)}.",
-        )
-
-    _, url_err = validate_url(norm_url, allowed_hosts)
-    if url_err:
-        return _error_dict("WEB_ALLOWLIST_BLOCKED", url_err, retryable=False)
-
     remaining = ctx.remaining_seconds()
     if remaining <= 0:
         return _error_dict(
@@ -123,27 +162,15 @@ async def request_page(
             "No remaining task time budget to execute HTTP request.",
             retryable=False,
         )
-    effective_timeout = min(float(timeout_sec), max(1.0, remaining - 2.0))
+    effective_timeout = min(float(requested_timeout), max(1.0, remaining - 2.0))
     connect_timeout = min(5.0, effective_timeout)
     exec_timeout = min(remaining, effective_timeout + 2.0)
 
-    body_bytes, resolved_ct = _encode_request_body(form, json_body, body, content_type)
-    spec: dict[str, Any] = {
-        "url": norm_url,
-        "method": norm_method,
-        "headers": {str(k): nfc(str(v)) for k, v in (headers or {}).items()},
-        "body_b64": base64.b64encode(body_bytes).decode("ascii") if body_bytes is not None else None,
-        "content_type": resolved_ct,
-        "session_id": session_id or "default",
-        "allowed_hosts": list(allowed_hosts) if allowed_hosts is not None else None,
-        "max_redirects": max(0, min(int(max_redirects), 20)),
-        "max_bytes": max(1024, min(int(max_bytes), 4 * 1024 * 1024)),
-        "timeout_sec": effective_timeout,
-        "connect_timeout_sec": connect_timeout,
-        "follow_redirects": bool(follow_redirects),
-    }
+    run_spec = dict(spec)
+    run_spec["timeout_sec"] = effective_timeout
+    run_spec["connect_timeout_sec"] = connect_timeout
 
-    command = _build_exec_command(spec)
+    command = _build_exec_command(run_spec)
     exec_res = await ctx.exec(command, timeout_sec=exec_timeout)
     if exec_res.exit_code != 0:
         stderr_preview = nfc((exec_res.stderr or "").strip())[:400]
@@ -163,6 +190,49 @@ async def request_page(
         )
     if not isinstance(raw, dict):
         return _error_dict("WEB_RUNNER_PROTOCOL_ERROR", "Runner output must be a JSON object.")
+    return raw
+
+
+async def _request_single_page(
+    ctx: ToolContext,
+    norm_url: str,
+    norm_method: str,
+    *,
+    form: dict | None,
+    headers: dict[str, str] | None,
+    json_body: Any,
+    body: str | bytes | None,
+    content_type: str | None,
+    session_id: str,
+    allowed_hosts: list[str] | None,
+    max_redirects: int,
+    max_bytes: int,
+    max_chars: int,
+    detail: str,
+    timeout_sec: float,
+    follow_redirects: bool,
+    include_raw_forms: bool,
+) -> dict[str, Any]:
+    _, url_err = validate_url(norm_url, allowed_hosts)
+    if url_err:
+        return _error_dict("WEB_ALLOWLIST_BLOCKED", url_err, retryable=False)
+
+    body_bytes, resolved_ct = _encode_request_body(form, json_body, body, content_type)
+    spec: dict[str, Any] = {
+        "mode": "text",
+        "url": norm_url,
+        "method": norm_method,
+        "headers": {str(k): nfc(str(v)) for k, v in (headers or {}).items()},
+        "body_b64": base64.b64encode(body_bytes).decode("ascii") if body_bytes is not None else None,
+        "content_type": resolved_ct,
+        "session_id": session_id or "default",
+        "allowed_hosts": list(allowed_hosts) if allowed_hosts is not None else None,
+        "max_redirects": max(0, min(int(max_redirects), 20)),
+        "max_bytes": max(1024, min(int(max_bytes), 4 * 1024 * 1024)),
+        "follow_redirects": bool(follow_redirects),
+    }
+
+    raw = await _exec_runner(ctx, spec, requested_timeout=timeout_sec)
     if not raw.get("ok"):
         return raw
 
@@ -170,6 +240,7 @@ async def request_page(
     status = int(raw.get("status", 0))
     resp_ct = str(raw.get("content_type", "application/octet-stream"))
     ct_base = resp_ct.split(";", 1)[0].strip().lower()
+    resp_headers = raw.get("headers") if isinstance(raw.get("headers"), dict) else {}
     body_text = str(raw.get("body_text", ""))
     body_truncated = bool(raw.get("body_truncated", False))
     redirect_chain = list(raw.get("redirect_chain") or [])
@@ -185,6 +256,7 @@ async def request_page(
     pagination: list[dict[str, str]] = []
     forms: list[dict[str, Any]] = []
     parsed_forms: list[dict[str, Any]] = []
+    mail_thread: dict[str, Any] | None = None
     text_truncated = False
 
     if ct_base in {"text/html", "application/xhtml+xml"} or (
@@ -201,11 +273,14 @@ async def request_page(
         pagination = distilled["pagination"]
         forms = distilled["forms"]
         parsed_forms = distilled["_parsed_forms"]
+        mail_thread = extract_mail_thread_from_html(body_text)
         if redirect_chain and distilled["has_password_input"]:
             auth_suspected = True
     elif ct_base == "application/json" or ct_base.endswith("+json"):
         try:
-            pretty = json.dumps(json.loads(body_text), ensure_ascii=False, separators=(",", ":"))
+            parsed_json = json.loads(body_text)
+            mail_thread = extract_mail_thread_from_json(parsed_json)
+            pretty = json.dumps(parsed_json, ensure_ascii=False, separators=(",", ":"))
         except ValueError:
             pretty = body_text
         text_truncated = len(pretty) > max_chars
@@ -213,6 +288,10 @@ async def request_page(
     else:
         text_truncated = len(body_text) > max_chars
         text_preview = body_text[:max_chars]
+
+    link_header_map = parse_link_header(resp_headers.get("link"), final_url)
+    pagination_links = _merge_pagination_links(link_header_map, pagination)
+    next_url = pagination_links.get("next")
 
     result: dict[str, Any] = {
         "ok": True,
@@ -228,12 +307,222 @@ async def request_page(
         "tables": tables,
         "links": links,
         "pagination": pagination,
+        "pagination_links": pagination_links,
+        "next_url": next_url,
+        "has_more": bool(next_url),
+        "pages_fetched": 1,
         "forms": forms,
         "redirect_chain": redirect_chain,
         "cookies_sent": cookies_sent,
         "cookies_received": cookies_received,
         "auth_required_suspected": auth_suspected,
     }
+    if mail_thread is not None:
+        result["mail_thread"] = mail_thread
     if include_raw_forms:
         result["_parsed_forms"] = parsed_forms
     return result
+
+
+async def request_page(
+    ctx: ToolContext,
+    url: str,
+    method: str = "GET",
+    form: dict | None = None,
+    *,
+    headers: dict[str, str] | None = None,
+    json_body: Any = None,
+    body: str | bytes | None = None,
+    content_type: str | None = None,
+    session_id: str = "default",
+    allowed_hosts: list[str] | None = None,
+    max_redirects: int = 10,
+    max_bytes: int = 524_288,
+    max_chars: int = 4000,
+    detail: str = "compact",
+    timeout_sec: float = 20.0,
+    follow_redirects: bool = True,
+    follow_pagination: bool = False,
+    max_pages: int = 3,
+    include_raw_forms: bool = False,
+) -> dict[str, Any]:
+    """Fetch a web page inside the task container with persistent cookies, allowlist, and optional pagination."""
+    norm_url = nfc(url) if isinstance(url, str) else ""
+    norm_method = (method or "GET").strip().upper()
+    if norm_method not in _ALLOWED_METHODS:
+        return _error_dict(
+            "WEB_INVALID_METHOD",
+            f"Unsupported HTTP method {norm_method!r}; use one of {sorted(_ALLOWED_METHODS)}.",
+        )
+
+    first = await _request_single_page(
+        ctx,
+        norm_url,
+        norm_method,
+        form=form,
+        headers=headers,
+        json_body=json_body,
+        body=body,
+        content_type=content_type,
+        session_id=session_id,
+        allowed_hosts=allowed_hosts,
+        max_redirects=max_redirects,
+        max_bytes=max_bytes,
+        max_chars=max_chars,
+        detail=detail,
+        timeout_sec=timeout_sec,
+        follow_redirects=follow_redirects,
+        include_raw_forms=include_raw_forms,
+    )
+    if not first.get("ok") or not follow_pagination or norm_method != "GET":
+        return first
+
+    capped_max_pages = max(1, min(int(max_pages), 10))
+    if capped_max_pages <= 1 or not first.get("next_url"):
+        return first
+
+    visited_urls: set[str] = {_canonical_url(first["url"]), _canonical_url(first["final_url"])}
+    seen_fingerprints: set[str] = {_content_fingerprint(first)}
+    pages: list[dict[str, Any]] = [first]
+    stopped_reason: str | None = None
+
+    while len(pages) < capped_max_pages:
+        candidate_next = pages[-1].get("next_url")
+        if not candidate_next:
+            break
+        canon_next = _canonical_url(candidate_next)
+        if canon_next in visited_urls:
+            stopped_reason = "cycle_detected"
+            break
+        _, next_err = validate_url(candidate_next, allowed_hosts)
+        if next_err:
+            stopped_reason = "allowlist_blocked"
+            break
+
+        nxt = await _request_single_page(
+            ctx,
+            candidate_next,
+            "GET",
+            form=None,
+            headers=headers,
+            json_body=None,
+            body=None,
+            content_type=None,
+            session_id=session_id,
+            allowed_hosts=allowed_hosts,
+            max_redirects=max_redirects,
+            max_bytes=max_bytes,
+            max_chars=max_chars,
+            detail=detail,
+            timeout_sec=timeout_sec,
+            follow_redirects=follow_redirects,
+            include_raw_forms=False,
+        )
+        if not nxt.get("ok"):
+            stopped_reason = str((nxt.get("error") or {}).get("code") or "fetch_error")
+            break
+        canon_final = _canonical_url(nxt["final_url"])
+        if canon_final in visited_urls:
+            stopped_reason = "unchanged_final_url"
+            break
+        fp = _content_fingerprint(nxt)
+        if fp in seen_fingerprints:
+            stopped_reason = "no_new_content"
+            break
+
+        visited_urls.add(canon_next)
+        visited_urls.add(canon_final)
+        seen_fingerprints.add(fp)
+        pages.append(nxt)
+        if nxt.get("auth_required_suspected"):
+            stopped_reason = "auth_required"
+            break
+
+    if len(pages) == 1 and stopped_reason is None:
+        return first
+
+    # Compact aggregation across fetched pages without context explosion
+    text_parts = [f"[Page {i + 1}] {p['text_preview']}" for i, p in enumerate(pages) if p.get("text_preview")]
+    combined_text = "\n\n".join(text_parts)
+    text_truncated = len(combined_text) > max_chars or any(p.get("truncated") for p in pages)
+    combined_text = combined_text[:max_chars]
+
+    merged_alerts: list[str] = []
+    for p in pages:
+        for a in p.get("alerts") or []:
+            if a not in merged_alerts:
+                merged_alerts.append(a)
+
+    merged_tables: list[dict[str, Any]] = []
+    max_tables = 10 if detail == "full" else 5
+    max_rows = 40 if detail == "full" else 15
+    for p in pages:
+        for tbl in p.get("tables") or []:
+            if merged_tables and merged_tables[-1]["headers"] == tbl["headers"]:
+                combined_rows = merged_tables[-1]["rows"] + tbl["rows"]
+                merged_tables[-1]["rows"] = combined_rows[:max_rows]
+                merged_tables[-1]["truncated"] = merged_tables[-1]["truncated"] or len(combined_rows) > max_rows
+            elif len(merged_tables) < max_tables:
+                merged_tables.append({
+                    "headers": list(tbl["headers"]),
+                    "rows": list(tbl["rows"][:max_rows]),
+                    "truncated": bool(tbl.get("truncated")) or len(tbl["rows"]) > max_rows,
+                })
+
+    merged_links: list[dict[str, str]] = []
+    seen_link_keys: set[tuple[str, str]] = set()
+    max_links = 60 if detail == "full" else 25
+    for p in pages:
+        for lnk in p.get("links") or []:
+            key = (lnk["href"], lnk["text"])
+            if key not in seen_link_keys:
+                seen_link_keys.add(key)
+                merged_links.append(lnk)
+                if len(merged_links) >= max_links:
+                    break
+        if len(merged_links) >= max_links:
+            break
+
+    merged_mail_msgs: list[dict[str, Any]] = []
+    seen_msg_ids: set[str] = set()
+    for p in pages:
+        mt = p.get("mail_thread")
+        if isinstance(mt, dict):
+            for msg in mt.get("messages") or []:
+                mid = str(msg.get("message_id") or "")
+                if mid and mid in seen_msg_ids:
+                    continue
+                if mid:
+                    seen_msg_ids.add(mid)
+                merged_mail_msgs.append(msg)
+
+    last = pages[-1]
+    remaining_next = last.get("next_url")
+    if stopped_reason in {"cycle_detected", "allowlist_blocked", "unchanged_final_url", "no_new_content"}:
+        remaining_next = None
+    elif remaining_next and _canonical_url(remaining_next) in visited_urls:
+        remaining_next = None
+
+    agg = dict(first)
+    agg.update({
+        "final_url": last["final_url"],
+        "status": last["status"],
+        "text_preview": combined_text,
+        "truncated": text_truncated,
+        "alerts": merged_alerts[:15],
+        "tables": merged_tables,
+        "links": merged_links,
+        "pagination": last["pagination"],
+        "pagination_links": last["pagination_links"],
+        "next_url": remaining_next,
+        "has_more": bool(remaining_next),
+        "pages_fetched": len(pages),
+        "cookies_sent": list(dict.fromkeys(c for p in pages for c in (p.get("cookies_sent") or []))),
+        "cookies_received": list(dict.fromkeys(c for p in pages for c in (p.get("cookies_received") or []))),
+        "auth_required_suspected": any(p.get("auth_required_suspected") for p in pages),
+    })
+    if stopped_reason:
+        agg["pagination_stopped_reason"] = stopped_reason
+    if merged_mail_msgs:
+        agg["mail_thread"] = build_thread_summary(merged_mail_msgs)
+    return agg

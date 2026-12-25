@@ -9,6 +9,7 @@ from __future__ import annotations
 import base64
 from datetime import timezone
 import email.utils
+import hashlib
 import http.client
 import ipaddress
 import json
@@ -40,6 +41,7 @@ _LOGIN_PATH_RE = re.compile(
 _LOGIN_QUERY_KEYS = frozenset({"next", "redirect", "return", "return_to", "returnto", "continue"})
 _REDIRECT_STATUSES = frozenset({301, 302, 303, 307, 308})
 _DEFAULT_COOKIE_DIR = "/tmp/team_agent_web_sessions"
+_DEFAULT_ATTACHMENT_DIR = "/tmp/team_agent_web_attachments"
 
 
 def nfc(text: str) -> str:
@@ -570,13 +572,12 @@ def run_http_spec(
                 decoded_bytes, decomp_truncated = _decompress_body(raw_body, content_encoding, max_bytes)
                 truncated = body_truncated or decomp_truncated
                 content_type = raw_headers.get("Content-Type") or "application/octet-stream"
-                charset = raw_headers.get_content_charset() or "utf-8"
-                try:
-                    body_text = nfc(decoded_bytes.decode(charset, errors="replace"))
-                except LookupError:
-                    body_text = nfc(decoded_bytes.decode("utf-8", errors="replace"))
 
                 resp_headers = {k.lower(): v for k, v in raw_headers.items()}
+                link_values = raw_headers.get_all("Link") or []
+                if len(link_values) > 1:
+                    resp_headers["link"] = ", ".join(link_values)
+
                 auth_suspected = (
                     status in (401, 403)
                     or "www-authenticate" in resp_headers
@@ -586,6 +587,68 @@ def run_http_spec(
                         and not _looks_like_login_url(initial_parsed)
                     )
                 )
+
+                if str(spec.get("mode") or "text") == "attachment":
+                    if truncated:
+                        return _error_payload(
+                            "WEB_ATTACHMENT_TOO_LARGE",
+                            f"Attachment exceeds max_bytes limit ({max_bytes} bytes).",
+                            False,
+                            url=url,
+                            final_url=cur_url,
+                            status=status,
+                            max_bytes=max_bytes,
+                            redirect_chain=redirect_chain,
+                            cookies_sent=cookies_sent,
+                            cookies_received=cookies_received,
+                        )
+                    sha256_hex = hashlib.sha256(decoded_bytes).hexdigest()
+                    size_bytes = len(decoded_bytes)
+                    saved_path: str | None = None
+                    if bool(spec.get("save_to_tmp", True)) and size_bytes > 0:
+                        att_dir = str(spec.get("attachment_dir") or _DEFAULT_ATTACHMENT_DIR)
+                        safe_sess = re.sub(r"[^A-Za-z0-9_.-]", "_", session_id or "default")[:64] or "default"
+                        raw_hint = str(spec.get("save_ext_hint") or "")
+                        safe_ext = re.sub(r"[^A-Za-z0-9.]", "", raw_hint)[:16]
+                        target_dir = os.path.join(att_dir, safe_sess)
+                        os.makedirs(target_dir, exist_ok=True)
+                        saved_path = os.path.join(target_dir, f"{sha256_hex[:16]}{safe_ext}")
+                        tmp_att = f"{saved_path}.tmp.{os.getpid()}.{time.monotonic_ns()}"
+                        try:
+                            with open(tmp_att, "wb") as afh:
+                                afh.write(decoded_bytes)
+                                afh.flush()
+                            os.replace(tmp_att, saved_path)
+                        finally:
+                            if os.path.exists(tmp_att):
+                                try:
+                                    os.unlink(tmp_att)
+                                except OSError:
+                                    pass
+                    return {
+                        "ok": True,
+                        "url": url,
+                        "final_url": cur_url,
+                        "status": status,
+                        "content_type": content_type,
+                        "content_disposition": raw_headers.get("Content-Disposition") or "",
+                        "headers": resp_headers,
+                        "size_bytes": size_bytes,
+                        "sha256": sha256_hex,
+                        "saved_path": saved_path,
+                        "body_b64": base64.b64encode(decoded_bytes).decode("ascii"),
+                        "redirect_chain": redirect_chain,
+                        "cookies_sent": cookies_sent,
+                        "cookies_received": cookies_received,
+                        "auth_required_suspected": auth_suspected,
+                    }
+
+                charset = raw_headers.get_content_charset() or "utf-8"
+                try:
+                    body_text = nfc(decoded_bytes.decode(charset, errors="replace"))
+                except LookupError:
+                    body_text = nfc(decoded_bytes.decode("utf-8", errors="replace"))
+
                 return {
                     "ok": True,
                     "url": url,

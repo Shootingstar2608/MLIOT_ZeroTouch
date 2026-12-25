@@ -97,14 +97,19 @@ class FakeToolContext:
         transport: FakeHTTPTransport | None = None,
         *,
         cookie_dir: str,
+        attachment_dir: str,
         remaining: float = 120.0,
         force_exec_result: ExecResult | None = None,
+        vision_handler: Callable[[list[ImageInput], str], ImageResult] | None = None,
     ) -> None:
         self.transport = transport
         self.cookie_dir = cookie_dir
+        self.attachment_dir = attachment_dir
         self._remaining = remaining
         self.force_exec_result = force_exec_result
+        self._vision_handler = vision_handler
         self.commands: list[tuple[str, float]] = []
+        self.vision_calls: list[tuple[list[ImageInput], str]] = []
 
     async def exec(self, command: str, timeout_sec: float = 30.0) -> ExecResult:
         self.commands.append((command, timeout_sec))
@@ -115,6 +120,7 @@ class FakeToolContext:
             return ExecResult(exit_code=2, stderr="Unexpected command format (missing fd3 payload heredoc)")
         spec = json.loads(match.group("payload"))
         spec["cookie_dir"] = self.cookie_dir
+        spec["attachment_dir"] = self.attachment_dir
         assert self.transport is not None, "FakeHTTPTransport required when exec is invoked"
         result = run_http_spec(spec, connection_factory=self.transport.connect)
         return ExecResult(exit_code=0, stdout=json.dumps(result, ensure_ascii=False, allow_nan=False))
@@ -126,7 +132,10 @@ class FakeToolContext:
         raise NotImplementedError
 
     async def vision(self, images: list[ImageInput], prompt: str) -> ImageResult:
-        raise NotImplementedError
+        self.vision_calls.append((list(images), prompt))
+        if self._vision_handler is not None:
+            return self._vision_handler(images, prompt)
+        return ImageResult(text="fake vision output", uncertain_fields=[])
 
     def remaining_seconds(self) -> float:
         return self._remaining
@@ -140,13 +149,16 @@ def make_ctx(tmp_path):
         remaining: float = 120.0,
         force_exec_result: ExecResult | None = None,
         cookie_subdir: str = "cookies",
+        vision_handler: Callable[[list[ImageInput], str], ImageResult] | None = None,
     ) -> FakeToolContext:
         transport = FakeHTTPTransport(handler) if handler is not None else None
         return FakeToolContext(
             transport,
             cookie_dir=str(tmp_path / cookie_subdir),
+            attachment_dir=str(tmp_path / "attachments"),
             remaining=remaining,
             force_exec_result=force_exec_result,
+            vision_handler=vision_handler,
         )
 
     return _factory
