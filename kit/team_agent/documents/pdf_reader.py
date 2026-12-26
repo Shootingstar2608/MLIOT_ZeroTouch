@@ -149,6 +149,7 @@ async def read_pdf(ctx: ToolContext, path: str, pages: list[int] | None = None, 
 
     ``visual=True`` also looks at pages whose text layer is fine, because ticks,
     strikethrough, stamps and handwriting never appear in that layer.
+    Pages with deferred vision keep any usable text and appear in ``next_pages``.
     """
     started = monotonic()
     path = check_path(path)
@@ -178,22 +179,26 @@ async def read_pdf(ctx: ToolContext, path: str, pages: list[int] | None = None, 
                     or monotonic() - started > VISION_START_LIMIT_SEC
                     or ctx.remaining_seconds() < MIN_REMAINING_SEC):
                 unread.append(number)
-                continue
-            vision_used += 1
-            if reason:
-                notes.append(f"Trang {number}: đọc bằng ảnh vì {reason}")
-            try:
-                rendered = await run_script(ctx, _RENDER, {
-                    "path": path, "page": number, "max_side": MAX_SIDE}, timeout_sec=30)
-                seen = await transcribe(ctx, image_input(rendered),
-                                        f"Chép toàn bộ nội dung trang {number} của tài liệu.")
-            except DocumentError as exc:
-                # One bad page must not discard the pages already read.
-                uncertain.append(f"Trang {number}: không đọc được bằng ảnh ({exc})")
+                notes.append(f"Trang {number}: chưa kiểm tra bằng ảnh do giới hạn thời gian "
+                             "hoặc số trang")
+                if not parts:
+                    continue
             else:
-                if seen.text.strip():
-                    parts.append(("vision", seen.text))
-                uncertain.extend(f"Trang {number}: {field}" for field in seen.uncertain_fields)
+                vision_used += 1
+                if reason:
+                    notes.append(f"Trang {number}: đọc bằng ảnh vì {reason}")
+                try:
+                    rendered = await run_script(ctx, _RENDER, {
+                        "path": path, "page": number, "max_side": MAX_SIDE}, timeout_sec=30)
+                    seen = await transcribe(ctx, image_input(rendered),
+                                            f"Chép toàn bộ nội dung trang {number} của tài liệu.")
+                except DocumentError as exc:
+                    # One bad page must not discard the pages already read.
+                    uncertain.append(f"Trang {number}: không đọc được bằng ảnh ({exc})")
+                else:
+                    if seen.text.strip():
+                        parts.append(("vision", seen.text))
+                    uncertain.extend(f"Trang {number}: {field}" for field in seen.uncertain_fields)
         elif images:
             notes.append(f"Trang {number}: có {images} ảnh chưa xem; dấu, chữ ký hoặc nội dung "
                          "trong ảnh không nằm trong text. Dùng visual=true nếu cần")

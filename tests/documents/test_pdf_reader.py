@@ -56,6 +56,20 @@ async def test_crossed_out_text_needs_visual_mode(pdf_task):
     assert "[gạch: 1.250.000] 1.200.000" in seen["text"] and "text_layer" in seen["text"]
 
 
+async def test_visual_mode_keeps_text_when_vision_is_deferred(pdf_task):
+    path = pdf_task.add("partial.pdf", pdf([text_page(LONG, strike=True), scan_page()]))
+    pdf_task.remaining = pdf_reader.MIN_REMAINING_SEC - 1
+
+    result = await read_pdf(pdf_task, path, visual=True)
+
+    assert result["backend"] == pdf_task.backend
+    assert result["text"].startswith("[Trang 1 | text_layer]\n") and LONG in result["text"]
+    assert [(page["page"], page["methods"]) for page in result["pages"]] == [(1, ["text_layer"])]
+    assert result["next_pages"] == [1, 2] and result["unread_count"] == 2
+    assert any("Trang 1: chưa kiểm tra bằng ảnh" in note for note in result["visual_notes"])
+    assert len(pdf_task.commands) == 1 and not pdf_task.vision_calls
+
+
 async def test_text_page_with_picture_is_flagged_not_silently_complete(pdf_task):
     path = pdf_task.add("dau.pdf", pdf([text_page("\n".join([LONG] * 3), image=True)]))
     result = await read_pdf(pdf_task, path)
@@ -121,10 +135,11 @@ def canned(task, monkeypatch, pages, total=None):
 
 
 async def test_vision_pages_are_capped_and_the_rest_is_reported(task, monkeypatch):
-    path = canned(task, monkeypatch, [("", 1)] * 9 + [(LONG, 0)])
+    path = canned(task, monkeypatch, [("", 1)] * 8 + [("Scanned 09", 1), (LONG, 0)])
     result = await read_pdf(task, path)
     assert len(task.vision_calls) == 8
     assert result["next_pages"] == [9]
+    assert "[Trang 9 | text_layer]\nScanned 09" in result["text"]
     assert "[Trang 10 | text_layer]" in result["text"], "text pages are still read"
 
 

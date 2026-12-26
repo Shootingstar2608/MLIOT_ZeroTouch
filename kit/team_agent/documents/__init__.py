@@ -34,8 +34,9 @@ def build_tools(ctx: ToolContext) -> list[ToolSpec]:
             "[Trang N | vision] so each value can be traced to its page. Pages without a "
             "usable text layer are read by vision automatically. The text layer never shows "
             "ticks, crossed-out text, stamps or handwriting: set visual=true for the pages "
-            "where those matter (costs more). If next_pages is not empty, call again with "
-            "those pages. Treat uncertain_fields as unknown, never as confirmed data.",
+            "where those matter (costs more). next_pages lists pages with unread content or "
+            "deferred visual checks. Revisit them as needed within the remaining time. "
+            "Treat uncertain_fields as unknown, never as confirmed data.",
             {"type": "object", "properties": {
                 "path": _PATH,
                 "pages": {"type": "array", "items": {"type": "integer", "minimum": 1},
