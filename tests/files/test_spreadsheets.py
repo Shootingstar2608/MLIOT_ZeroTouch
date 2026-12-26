@@ -4,6 +4,7 @@ import json
 
 import pytest
 import openpyxl
+from openpyxl.chart import BarChart, Reference
 
 from team_agent.files.spreadsheets import inspect_workbook
 
@@ -25,6 +26,24 @@ def workbook_fixture(task_ctx):
     ws["A4"] = "Gộp"
     ws["F100"] = 1
     wb.create_sheet("Metadata")["A1"] = True
+    wb.save(path)
+    wb.close()
+    return path
+
+
+@pytest.fixture
+def workbook_with_chart_sheet(task_ctx):
+    path = task_ctx.root / "files" / "chart.xlsx"
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.title = "Dữ liệu"
+    ws["A1"] = 42
+    chart = BarChart()
+    chart.add_data(Reference(ws, min_col=1, min_row=1, max_row=1))
+    wb.create_chartsheet("Biểu đồ", index=0).add_chart(chart)
+    wb.create_sheet("Tóm tắt")["A1"] = 43
+    wb.create_sheet("Kiểm tra")["A1"] = 44
+    wb.create_sheet("Lưu trữ")["A1"] = 45
     wb.save(path)
     wb.close()
     return path
@@ -67,6 +86,36 @@ async def test_inspect_selected_range_and_bounds(task_ctx):
         await inspect_workbook(task_ctx, "/app/files/book.xlsx", sheet="Dữ liệu", cell_range="XFE1:XFE2")
     with pytest.raises(ValueError):
         await inspect_workbook(task_ctx, "/app/files/book.xlsx", sheet="Unknown")
+
+
+async def test_chart_sheet_keeps_workbook_order_and_worksheet_previews(task_ctx, workbook_with_chart_sheet):
+    before = workbook_with_chart_sheet.read_bytes()
+    result = await inspect_workbook(task_ctx, "/app/files/chart.xlsx")
+
+    assert result["sheet_count"] == 5
+    assert [sheet["name"] for sheet in result["sheets"]] == [
+        "Biểu đồ", "Dữ liệu", "Tóm tắt", "Kiểm tra", "Lưu trữ",
+    ]
+    chart, *worksheets = result["sheets"]
+    assert chart["sheet_type"] == "chartsheet"
+    assert chart["max_row"] is None and chart["max_column"] is None
+    assert chart["preview"] == [] and chart["preview_range"] is None
+    assert chart["truncated"] is False
+    assert [sheet["preview"] for sheet in worksheets] == [[[42]], [[43]], [[44]], []]
+    assert worksheets[-1]["truncated"] and result["truncated"]
+    assert workbook_with_chart_sheet.read_bytes() == before
+
+
+async def test_selecting_chart_sheet_returns_metadata_and_rejects_cell_ranges(task_ctx, workbook_with_chart_sheet):
+    result = await inspect_workbook(task_ctx, "/app/files/chart.xlsx", sheet="Biểu đồ")
+
+    assert result["sheet_count"] == 5
+    chart, = result["sheets"]
+    assert chart["name"] == "Biểu đồ"
+    assert chart["sheet_type"] == "chartsheet"
+    assert chart["preview"] == []
+    with pytest.raises(ValueError, match="cell_range requires a worksheet with cells"):
+        await inspect_workbook(task_ctx, "/app/files/chart.xlsx", sheet="Biểu đồ", cell_range="A1:B2")
 
 
 async def test_inspection_rejects_limits_before_execution(task_ctx):

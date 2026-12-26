@@ -28,8 +28,8 @@ def build_tools(ctx: ToolContext) -> list[ToolSpec]:
             "file_inspect_workbook",
             "Inspect an XLSX inside the task without modifying it. Returns sheets, "
             "dimensions, bounded values/types/formats and merged cell information. "
-            "Use sheet and cell_range (A1:B10) for a targeted preview. Formula text "
-            "is returned, not recalculated results. Respect the task's permitted inputs.",
+            "Chart sheets return metadata. Use sheet and cell_range (A1:B10) for a worksheet "
+            "preview. Formula cells return their formula text. Respect the task's permitted inputs.",
             _object({"path": _PATH, "sheet": {"type": "string", "minLength": 1},
                      "cell_range": {"type": "string", "minLength": 1, "maxLength": 32},
                      "max_rows": {"type": "integer", "minimum": 1, "maximum": 50},

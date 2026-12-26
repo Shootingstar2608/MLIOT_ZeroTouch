@@ -25,6 +25,7 @@ def main(args):
         raise ValueError("Expected an existing .xlsx workbook")
     ensure_xlsx_dependencies()
     from openpyxl import load_workbook
+    from openpyxl.chartsheet import Chartsheet
     from openpyxl.utils.cell import get_column_letter, range_boundaries
 
     workbook = load_workbook(path, data_only=False)
@@ -36,6 +37,8 @@ def main(args):
         if args["cell_range"]:
             if selected is None:
                 raise ValueError("cell_range requires a sheet")
+            if isinstance(workbook[selected], Chartsheet):
+                raise ValueError("cell_range requires a worksheet with cells")
             bounds = range_boundaries(args["cell_range"])
             if (any(x is None for x in bounds) or
                     not (1 <= bounds[0] <= bounds[2] <= 16384 and
@@ -53,15 +56,15 @@ def main(args):
         }
         cells_left = 300
         text_left = 9000
-        for index, name in enumerate(names):
+        previews_left = 3
+        for name in names:
             ws = workbook[name]
-            merges = sorted(str(r) for r in ws.merged_cells.ranges)
             info = {
                 "name": name,
-                "max_row": ws.max_row,
-                "max_column": ws.max_column,
-                "merged_ranges": merges[:15],
-                "merged_ranges_truncated": len(merges) > 15,
+                "max_row": None,
+                "max_column": None,
+                "merged_ranges": [],
+                "merged_ranges_truncated": False,
                 "preview": [],
                 "cell_types": [],
                 "number_formats": {},
@@ -69,11 +72,23 @@ def main(args):
                 "truncated": False,
             }
             result["sheets"].append(info)
-            # Return dimensions for additional sheets; callers can select one.
-            if index >= 3 or cells_left <= 0 or text_left <= 0:
+            if isinstance(ws, Chartsheet):
+                info["sheet_type"] = "chartsheet"
+                continue
+
+            merges = sorted(str(r) for r in ws.merged_cells.ranges)
+            info.update(
+                max_row=ws.max_row,
+                max_column=ws.max_column,
+                merged_ranges=merges[:15],
+                merged_ranges_truncated=len(merges) > 15,
+            )
+            # Return dimensions for additional worksheets; callers can select one.
+            if previews_left <= 0 or cells_left <= 0 or text_left <= 0:
                 info["truncated"] = True
                 result["truncated"] = True
                 continue
+            previews_left -= 1
             c1, r1, c2, r2 = bounds or (1, 1, ws.max_column, ws.max_row)
             end_col = min(c2, c1 + args["max_columns"] - 1, c1 + cells_left - 1)
             end_row = min(r2, r1 + args["max_rows"] - 1)
