@@ -32,7 +32,7 @@ Kết quả:
 | `pages` | Metadata từng trang: `methods`, `embedded_images`, `truncated` |
 | `visual_notes` | Vì sao một trang được đọc bằng ảnh, hoặc trang có ảnh chưa xem |
 | `uncertain_fields` | Phần không chắc, kèm số trang. Không dùng như dữ liệu đã xác nhận |
-| `next_pages`, `unread_count` | Trang chưa đọc; gọi lại tool với các trang này |
+| `next_pages`, `unread_count` | Trang chưa đọc hoặc chưa kịp xem ảnh (text đọc được vẫn giữ trong `text`); gọi lại tool với các trang này |
 
 ### `doc_read_image(path, prompt, crop?, verify?)`
 
@@ -184,6 +184,31 @@ lại, chưa gồm lượt đầu. Cột phát hiện và cảnh báo nhầm so 
 - Kit chỉ có 8 phiếu viết tay nên cách làm được chọn và đo trên cùng một bộ; chưa có bộ độc lập để
   kiểm tra. Chưa đo `verify` trên chữ in.
 
+### Tầng 2e: suy luận, prompt và temperature (26/12/2026)
+
+Cùng 8 phiếu viết tay, V Swift, ảnh phóng to tới 1900 px, hai lượt mỗi phiếu. Gọi gateway trực tiếp bằng
+script đo, chưa đưa vào tool.
+
+| Cách gọi | Trường đúng | Token/ảnh | Giây/ảnh |
+|---|---:|---:|---:|
+| Temperature mặc định (dòng "Phóng to cả ảnh" ở mục 2d) | 146/160 (91,2%) | 2.872 | 7,8 |
+| **Temperature 0** | **150/160 (93,8%)** | 2.869 | 4 |
+| Temperature 0, prompt "không tự sửa thành từ quen thuộc" | 150/160 (93,8%) | 2.906 | 4 |
+| Temperature 0, prompt "nét mơ hồ thì chọn cụm từ có nghĩa" | 150/160 (93,8%) | 2.927 | 3,5 |
+| Bật suy luận, temperature mặc định | 130/150 (86,7%) * | 6.589 | 19 |
+
+\* 15 lượt; một lượt không có kết quả vì hết giờ. V Pro bật suy luận mới có 1 lượt nên không kết luận.
+
+- Ba cách dùng temperature 0 sai đúng cùng 10 trường, đều ở phần chữ của địa chỉ và lý do nộp. Đổi
+  prompt không có tác dụng trên bộ này.
+- Bật suy luận kém hơn, nhưng phép đo này cũng khác temperature nên không tách riêng được nguyên nhân.
+- `logprobs` cho thấy model không nghiêng về từ quen thuộc: "tiền" bị đọc thành "biên" với xác suất
+  81%, còn "tiền" chỉ 11%. Lấy ngưỡng 0,9 để bắt đủ 10 trường sai thì báo nhầm 33/118 trường đúng, nên
+  chưa thay được cách so hai lần đọc của `verify`.
+- Chênh lệch giữa temperature mặc định và 0 chỉ là 4 trường, và cách phóng to đã được chọn trên chính 8
+  phiếu này. Cần bộ ảnh khác để xác nhận.
+- Có 7 lượt gọi hết giờ (`APITimeoutError`) trong lúc đo; các lượt này không tính vào điểm.
+
 ### Chưa kiểm chứng
 
 - Chưa chạy trong container, chưa chạy example grader, chưa có điểm Public hay Portal.
@@ -203,12 +228,10 @@ lại, chưa gồm lượt đầu. Cột phát hiện và cảnh báo nhầm so 
 1. **Chọn model cho vision.** `model_client.vision` luôn dùng model đầu tiên trong
    `VNPTAI_MODELS`. Đổi sang V Pro không cải thiện chữ viết tay trong bộ đo; muốn đối chiếu hai
    model thì `ctx.vision` cần cho phép chọn model.
+   Nên đặt `temperature=0` cho lượt gọi vision; hiện core dùng giá trị mặc định của gateway (mục 2e).
 2. **Lỗi gọi model khi đọc ảnh làm hỏng lượt chạy**, vì registry chuyển tiếp `APIError`. Theo README
    của kit, batch tự chạy lại tối đa 2 lần với `APIConnectionError` và `RateLimitError` (429), nhưng
    **không** chạy lại khi hết giờ (`APITimeoutError`). Khi đo đã gặp cả ba. Cần quyết định có thử lại
    lỗi hết giờ ở core hay không, và giới hạn số lượt chạy song song để tránh 429.
 3. **Dependency cho CI** (không tự sửa `pyproject.toml`): thêm `pypdfium2` và `pillow` vào nhóm
    `dev`, hoặc cài `poppler-utils`. Nếu không, CI sẽ bỏ qua phần lớn test chạy PDF thật.
-4. **Xung đột tên test khi ghép nhánh:** `tests/web` và `tests/desktop` đều có
-   `test_provider.py` nhưng không có `__init__.py`, nên pytest báo `import file mismatch`.
-   Thêm `__init__.py` vào hai thư mục là đủ. Tên các tool của bốn provider không trùng nhau.
