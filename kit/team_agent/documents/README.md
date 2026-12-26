@@ -32,7 +32,7 @@ Kết quả:
 | `pages` | Metadata từng trang: `methods`, `embedded_images`, `truncated` |
 | `visual_notes` | Vì sao một trang được đọc bằng ảnh, hoặc trang có ảnh chưa xem |
 | `uncertain_fields` | Phần không chắc, kèm số trang. Không dùng như dữ liệu đã xác nhận |
-| `next_pages`, `unread_count` | Trang chưa đọc; gọi lại tool với các trang này |
+| `next_pages`, `unread_count` | Trang chưa đọc hoặc chưa kịp xem ảnh (text đọc được vẫn giữ trong `text`); gọi lại tool với các trang này |
 
 ### `doc_read_image(path, prompt, crop?, verify?)`
 
@@ -235,6 +235,3 @@ script đo, chưa đưa vào tool.
    lỗi hết giờ ở core hay không, và giới hạn số lượt chạy song song để tránh 429.
 3. **Dependency cho CI** (không tự sửa `pyproject.toml`): thêm `pypdfium2` và `pillow` vào nhóm
    `dev`, hoặc cài `poppler-utils`. Nếu không, CI sẽ bỏ qua phần lớn test chạy PDF thật.
-4. **Xung đột tên test khi ghép nhánh:** `tests/web` và `tests/desktop` đều có
-   `test_provider.py` nhưng không có `__init__.py`, nên pytest báo `import file mismatch`.
-   Thêm `__init__.py` vào hai thư mục là đủ. Tên các tool của bốn provider không trùng nhau.
