@@ -12,7 +12,6 @@ from .config import ALLOWED_MODELS, AgentSettings
 from .contracts import ImageInput, ImageResult, ModelProtocolError
 from .trajectory import Trajectory
 
-
 @dataclass(frozen=True, slots=True)
 class Completion:
     response_id: str
