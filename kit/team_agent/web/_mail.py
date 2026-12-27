@@ -1,7 +1,7 @@
 """Pure-stdlib email thread reconstruction, amendment detection, and RFC 5322 reply headers."""
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import email.utils
 import heapq
 from html.parser import HTMLParser
@@ -18,30 +18,127 @@ _AMENDMENT_KEYWORDS: tuple[str, ...] = (
     "đính chính",
     "cập nhật",
     "thay thế",
+    "thay cho",
     "bổ sung",
     "điều chỉnh",
     "sửa lại",
+    "thu hồi",
+    "rút lại",
     "hủy bỏ",
     "hủy đơn",
+    "hủy hiệu lực",
+    "không còn hiệu lực",
     "errata",
     "correction",
     "amendment",
     "superseded",
+)
+_AMENDMENT_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = tuple(
+    (kw, re.compile(rf"(?<!\w){re.escape(kw)}(?!\w)"))
+    for kw in _AMENDMENT_KEYWORDS
+)
+_NEGATION_PREFIX_RE = re.compile(
+    r"(?:^|[ \t,;:.!?()\[\]\"'“”‘’\-—/])"
+    r"(?:"
+    r"(?:không|chưa|chẳng|khỏi)"
+    r"(?:[ \t]+(?:cần(?:[ \t]+(?:phải|thiết))?|phải|có(?:[ \t]+(?:nhu[ \t]+cầu|bản|sự|việc))?|thể|muốn|nên|được|bị|sẽ|tiến[ \t]+hành|thực[ \t]+hiện|áp[ \t]+dụng|yêu[ \t]+cầu|đề[ \t]+nghị))?"
+    r"(?:[ \t]+(?:bản|việc|sự))?"
+    r"|(?:no(?:[ \t]+need(?:[ \t]+(?:to|for))?)?|not|without|(?:do|does|did|will|would|should)[ \t]+not|(?:don't|doesn't|didn't|won't|wouldn't|shouldn't))"
+    r")[ \t]+$",
+    re.IGNORECASE,
+)
+_QUOTE_DIVIDER_RE = re.compile(
+    r"^(?:"
+    r"-{2,}\s*(?:original\s+message|forwarded\s+message|thư\s+gốc|tin\s+nhắn\s+gốc|thư\s+(?:được\s+)?chuyển\s+tiếp)\s*-{2,}"
+    r"|begin\s+forwarded\s+message\s*:?"
+    r")$",
+    re.IGNORECASE,
+)
+_QUOTE_ATTRIBUTION_RE = re.compile(
+    r"^(?:on\s+.+\bwrote|vào\s+.+đã\s+viết|ngày\s+.+đã\s+viết)\s*:$",
+    re.IGNORECASE,
+)
+_VN_DATE_RE = re.compile(
+    r"^(?P<d>\d{1,2})/(?P<m>\d{1,2})/(?P<y>\d{4})"
+    r"(?:[T\s]+(?P<H>\d{1,2}):(?P<M>\d{2})(?::(?P<S>\d{2}))?)?"
+    r"(?:\s*(?P<tz>Z|z|[+-]\d{2}:?\d{2}))?$"
 )
 _MSG_ID_TOKEN_RE = re.compile(r"<[^<>\s]+@[^<>\s]+>")
 _HEADER_LINE_RE = re.compile(
     r"^(Message-ID|In-Reply-To|References|Subject|From|Sender|To|Date)\s*:\s*(.+)$",
     re.IGNORECASE,
 )
-_MAIL_CONTAINER_CLASS_RE = re.compile(
-    r"(?:^|[\s_-])(message|email|mail-item|mail-message|thread-item|thread-message|msg-item|letter)(?:$|[\s_-])",
-    re.IGNORECASE,
+_MAIL_ITEM_CLASS_TOKENS = frozenset({
+    "message",
+    "email",
+    "mail",
+    "mail-item", "mail_item",
+    "mail-message", "mail_message",
+    "mail-entry", "mail_entry",
+    "mail-card", "mail_card",
+    "message-item", "message_item",
+    "message-card", "message_card",
+    "message-entry", "message_entry",
+    "email-item", "email_item",
+    "email-message", "email_message",
+    "email-card", "email_card",
+    "email-entry", "email_entry",
+    "thread-item", "thread_item",
+    "thread-message", "thread_message",
+    "thread-entry", "thread_entry",
+    "msg", "msg-item", "msg_item", "msg-card", "msg_card",
+    "letter",
+})
+_MAIL_WRAPPER_CLASS_SUFFIXES = (
+    "-list", "_list",
+    "-thread", "_thread",
+    "-container", "_container",
+    "-wrapper", "_wrapper",
+    "-group", "_group",
+    "-feed", "_feed",
 )
+_MAIL_WRAPPER_CLASS_TOKENS = frozenset({"messages", "emails", "mails", "threads"})
+_BLOCK_BREAK_TAGS = frozenset({
+    "p", "div", "br", "li", "tr", "dt", "dd", "pre",
+    "h1", "h2", "h3", "h4", "h5", "h6", "section", "article", "header", "footer", "hr",
+})
+_CELL_SEP_TAGS = frozenset({"td", "th"})
 _VOID_TAGS = frozenset({
     "area", "base", "br", "col", "embed", "hr", "img", "input",
     "link", "meta", "param", "source", "track", "wbr",
 })
 _IGNORED_TAGS = frozenset({"script", "style", "noscript", "svg", "template"})
+
+
+def _is_mail_item_class(cls: str) -> bool:
+    """Return True if class list identifies an individual email item rather than a thread wrapper or sub-part."""
+    if not cls:
+        return False
+    has_item = False
+    for raw_tok in cls.lower().split():
+        base = raw_tok.split("--", 1)[0]
+        if base in _MAIL_WRAPPER_CLASS_TOKENS or base.endswith(_MAIL_WRAPPER_CLASS_SUFFIXES):
+            return False
+        if base in _MAIL_ITEM_CLASS_TOKENS:
+            has_item = True
+    return has_item
+
+
+def strip_quoted_reply_text(text: str) -> str:
+    """Remove quoted reply lines ('> ...'), attribution lines, and '--- Original Message ---' blocks."""
+    if not text:
+        return ""
+    out: list[str] = []
+    for raw_line in nfc(text).splitlines():
+        stripped = raw_line.strip()
+        if _QUOTE_DIVIDER_RE.match(stripped):
+            break
+        if stripped.startswith(">"):
+            continue
+        if _QUOTE_ATTRIBUTION_RE.match(stripped):
+            continue
+        out.append(raw_line)
+    return "\n".join(out).strip()
 
 
 def normalize_subject(subject: str) -> str:
@@ -56,9 +153,31 @@ def normalize_subject(subject: str) -> str:
 
 
 def detect_amendment(subject: str, body: str) -> tuple[bool, list[str]]:
-    """Detect amendment/correction/superseding signals in NFC-normalized subject or body."""
-    combined = nfc(f"{subject or ''}\n{body or ''}").lower()
-    matched = [kw for kw in _AMENDMENT_KEYWORDS if kw in combined]
+    """Detect non-negated amendment/revocation signals in NFC-normalized subject or unquoted body."""
+    segments = [
+        nfc(subject or "").lower(),
+        nfc(strip_quoted_reply_text(body or "")).lower(),
+    ]
+    matched: list[str] = []
+    for kw, pattern in _AMENDMENT_PATTERNS:
+        inherently_negative = kw.startswith("không ")
+        found_positive = False
+        for seg in segments:
+            if not seg:
+                continue
+            for m in pattern.finditer(seg):
+                if inherently_negative:
+                    found_positive = True
+                    break
+                line_start = seg.rfind("\n", 0, m.start()) + 1
+                prefix = seg[line_start : m.start()]
+                if not _NEGATION_PREFIX_RE.search(prefix):
+                    found_positive = True
+                    break
+            if found_positive:
+                break
+        if found_positive:
+            matched.append(kw)
     return bool(matched), matched
 
 
@@ -109,41 +228,112 @@ def _dedup(items: list[str]) -> list[str]:
     return out
 
 
-def parse_mail_timestamp(raw: str | int | float | None) -> float | None:
-    """Parse RFC 2822/5322 or ISO-8601 date string into UTC epoch seconds."""
-    if raw is None:
-        return None
+def _parse_mail_datetime(raw: str | int | float | None) -> tuple[datetime | None, bool]:
+    """Parse RFC 2822/5322, ISO-8601, or Vietnamese dd/mm/yyyy date; return (datetime, has_explicit_tz)."""
+    if raw is None or isinstance(raw, bool):
+        return None, False
     if isinstance(raw, (int, float)):
-        return float(raw)
+        try:
+            return datetime.fromtimestamp(float(raw), tz=timezone.utc), True
+        except (ValueError, OverflowError, OSError):
+            return None, False
     text = nfc(str(raw).strip())
     if not text:
-        return None
+        return None, False
     try:
         dt = email.utils.parsedate_to_datetime(text)
-        if dt.tzinfo is None:
-            dt = dt.replace(tzinfo=timezone.utc)
-        return dt.timestamp()
+        return dt, dt.tzinfo is not None
     except (TypeError, ValueError, OverflowError):
         pass
     iso_candidate = text[:-1] + "+00:00" if text.endswith(("Z", "z")) else text
     try:
         dt = datetime.fromisoformat(iso_candidate)
-        if dt.tzinfo is None:
-            dt = dt.replace(tzinfo=timezone.utc)
-        return dt.timestamp()
+        return dt, dt.tzinfo is not None
     except ValueError:
+        pass
+    vn_match = _VN_DATE_RE.match(text)
+    if vn_match:
+        day = int(vn_match.group("d"))
+        month = int(vn_match.group("m"))
+        year = int(vn_match.group("y"))
+        hour = int(vn_match.group("H")) if vn_match.group("H") is not None else 0
+        minute = int(vn_match.group("M")) if vn_match.group("M") is not None else 0
+        second = int(vn_match.group("S")) if vn_match.group("S") is not None else 0
+        tz_raw = vn_match.group("tz")
+        tzinfo: timezone | None = None
+        if tz_raw:
+            if tz_raw in ("Z", "z"):
+                tzinfo = timezone.utc
+            else:
+                sign = 1 if tz_raw[0] == "+" else -1
+                digits = tz_raw[1:].replace(":", "")
+                tz_h = int(digits[:2])
+                tz_m = int(digits[2:4])
+                if tz_h > 23 or tz_m > 59:
+                    return None, False
+                tzinfo = timezone(sign * timedelta(hours=tz_h, minutes=tz_m))
+        try:
+            dt = datetime(year, month, day, hour, minute, second, tzinfo=tzinfo)
+            return dt, tzinfo is not None
+        except ValueError:
+            return None, False
+    return None, False
+
+
+def parse_mail_timestamp(raw: str | int | float | None) -> float | None:
+    """Parse RFC 2822/5322, ISO-8601, or dd/mm/yyyy date string into UTC epoch seconds."""
+    dt, has_tz = _parse_mail_datetime(raw)
+    if dt is None:
         return None
+    if not has_tz:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt.timestamp()
 
 
-def build_reply_headers(message: dict[str, Any]) -> dict[str, str]:
-    """Compute RFC 5322 reply headers (in_reply_to, references, subject) for a target message."""
+def build_reply_headers(
+    message: dict[str, Any],
+    *,
+    thread_messages: list[dict[str, Any]] | None = None,
+) -> dict[str, str]:
+    """Compute RFC 5322 reply headers (in_reply_to, references, subject) with full ancestor chain."""
     target_mid = format_message_id(message.get("message_id"))
-    refs = parse_message_id_list(message.get("references"))
-    parent_irt = format_message_id(message.get("in_reply_to"))
-    if parent_irt and parent_irt not in refs:
-        refs.append(parent_irt)
-    if target_mid and target_mid not in refs:
-        refs.append(target_mid)
+    by_id: dict[str, dict[str, Any]] = {}
+    for msg in thread_messages or []:
+        mid = format_message_id(msg.get("message_id"))
+        if mid and mid not in by_id:
+            by_id[mid] = msg
+
+    chain_msgs: list[dict[str, Any]] = [message]
+    visited: set[str] = set()
+    if target_mid:
+        visited.add(target_mid)
+    cur = message
+    while True:
+        parent_id = format_message_id(cur.get("in_reply_to"))
+        if not parent_id:
+            cur_refs = parse_message_id_list(cur.get("references"))
+            if cur_refs:
+                parent_id = cur_refs[-1]
+        if not parent_id or parent_id in visited:
+            break
+        parent_msg = by_id.get(parent_id)
+        if parent_msg is None:
+            break
+        visited.add(parent_id)
+        chain_msgs.append(parent_msg)
+        cur = parent_msg
+
+    refs: list[str] = []
+    for ancestor in reversed(chain_msgs):
+        for ref_id in parse_message_id_list(ancestor.get("references")):
+            if ref_id not in refs:
+                refs.append(ref_id)
+        anc_irt = format_message_id(ancestor.get("in_reply_to"))
+        if anc_irt and anc_irt not in refs:
+            refs.append(anc_irt)
+        anc_mid = format_message_id(ancestor.get("message_id"))
+        if anc_mid and anc_mid not in refs:
+            refs.append(anc_mid)
 
     raw_subj = nfc(str(message.get("subject") or "").strip())
     if not raw_subj:
@@ -196,7 +386,9 @@ def _normalize_message_dict(raw: dict[str, Any]) -> dict[str, Any] | None:
         return None
 
     ts = parse_mail_timestamp(date_raw)
-    is_amend, signals = detect_amendment(subject, body)
+    unquoted_body = strip_quoted_reply_text(body)
+    is_amend, signals = detect_amendment(subject, unquoted_body)
+    preview_source = unquoted_body or body
     return {
         "message_id": msg_id,
         "in_reply_to": in_reply_to,
@@ -206,10 +398,16 @@ def _normalize_message_dict(raw: dict[str, Any]) -> dict[str, Any] | None:
         "sender": sender,
         "date": date_str,
         "timestamp": ts,
-        "body_preview": body[:600],
+        "body_preview": preview_source[:600],
         "is_amendment": is_amend,
         "amendment_signals": signals,
     }
+
+
+def _normalize_multiline_text(chunks: list[str]) -> str:
+    raw = nfc("".join(chunks))
+    lines = [re.sub(r"[ \t\r\f\v]+", " ", ln).strip() for ln in raw.splitlines()]
+    return "\n".join(ln for ln in lines if ln)
 
 
 class _HTMLMailExtractor(HTMLParser):
@@ -218,6 +416,7 @@ class _HTMLMailExtractor(HTMLParser):
     def __init__(self) -> None:
         super().__init__(convert_charrefs=True)
         self._ignore_depth = 0
+        self._quote_depth = 0
         self._tag_stack: list[str] = []
         self._active_msg: dict[str, Any] | None = None
         self._active_depth = 0
@@ -227,17 +426,33 @@ class _HTMLMailExtractor(HTMLParser):
         self.messages: list[dict[str, Any]] = []
         self._page_lines: list[str] = []
 
+    def _emit_separator(self, sep: str, *, include_sub: bool = True) -> None:
+        self._page_lines.append(sep)
+        if self._active_msg is not None:
+            self._active_msg["raw_lines"].append(sep)
+            if include_sub and self._sub_role is not None:
+                self._sub_buf.append(sep)
+
+    def _flush_sub_role(self) -> None:
+        if self._active_msg is None or self._sub_role is None:
+            return
+        if self._sub_role == "body":
+            text = _normalize_multiline_text(self._sub_buf)
+        else:
+            text = nfc(re.sub(r"\s+", " ", "".join(self._sub_buf)).strip())
+        if text:
+            if self._sub_role == "body":
+                self._active_msg["body_parts"].append(text)
+            elif not self._active_msg.get(self._sub_role):
+                self._active_msg[self._sub_role] = text
+        self._sub_role = None
+        self._sub_buf = []
+
     def handle_starttag(self, tag: str, attrs_list: list[tuple[str, str | None]]) -> None:
         if "@" in tag:
             self.handle_data(self.get_starttag_text() or f"<{tag}>")
             return
         tag = tag.lower()
-        attrs = {k.lower(): ("" if v is None else nfc(v)) for k, v in attrs_list if k}
-        is_void = tag in _VOID_TAGS
-        if not is_void:
-            self._tag_stack.append(tag)
-        depth = len(self._tag_stack)
-
         if self._ignore_depth > 0:
             if tag in _IGNORED_TAGS:
                 self._ignore_depth += 1
@@ -245,9 +460,24 @@ class _HTMLMailExtractor(HTMLParser):
         if tag in _IGNORED_TAGS:
             self._ignore_depth = 1
             return
+        if self._quote_depth > 0:
+            if tag == "blockquote":
+                self._quote_depth += 1
+            return
+        if tag == "blockquote":
+            self._quote_depth = 1
+            return
 
-        if tag in {"p", "div", "br", "li", "tr", "dt", "dd", "pre", "h1", "h2", "h3", "h4"}:
-            self._page_lines.append("\n")
+        attrs = {k.lower(): ("" if v is None else nfc(v)) for k, v in attrs_list if k}
+        is_void = tag in _VOID_TAGS
+        if not is_void:
+            self._tag_stack.append(tag)
+        depth = len(self._tag_stack)
+
+        if tag in _BLOCK_BREAK_TAGS:
+            self._emit_separator("\n")
+        elif tag in _CELL_SEP_TAGS:
+            self._emit_separator(" ")
 
         cls = attrs.get("class", "")
         has_msg_attr = any(
@@ -255,7 +485,7 @@ class _HTMLMailExtractor(HTMLParser):
         )
         is_msg_container = (not is_void) and (
             has_msg_attr
-            or (tag in {"article", "section", "div", "li", "tr"} and bool(_MAIL_CONTAINER_CLASS_RE.search(cls)))
+            or (tag in {"article", "section", "div", "li", "tr"} and _is_mail_item_class(cls))
         )
 
         if self._active_msg is None and is_msg_container:
@@ -309,8 +539,10 @@ class _HTMLMailExtractor(HTMLParser):
         if self._ignore_depth > 0:
             if tag in _IGNORED_TAGS:
                 self._ignore_depth -= 1
-            if self._tag_stack and self._tag_stack[-1] == tag:
-                self._tag_stack.pop()
+            return
+        if self._quote_depth > 0:
+            if tag == "blockquote":
+                self._quote_depth -= 1
             return
 
         if tag in self._tag_stack:
@@ -320,33 +552,43 @@ class _HTMLMailExtractor(HTMLParser):
             close_idx = None
             closed_depth = len(self._tag_stack) + 1
 
+        sep = "\n" if tag in _BLOCK_BREAK_TAGS else (" " if tag in _CELL_SEP_TAGS else None)
+
         if self._active_msg is not None:
-            if self._sub_role is not None and closed_depth <= self._sub_depth:
-                text = nfc(re.sub(r"\s+", " ", "".join(self._sub_buf)).strip())
-                if text:
-                    if self._sub_role == "body":
-                        self._active_msg["body_parts"].append(text)
-                    elif not self._active_msg.get(self._sub_role):
-                        self._active_msg[self._sub_role] = text
-                self._sub_role = None
-                self._sub_buf = []
+            closing_sub = self._sub_role is not None and closed_depth <= self._sub_depth
+            if sep is not None and not closing_sub:
+                self._emit_separator(sep)
+            if closing_sub:
+                self._flush_sub_role()
+                if sep is not None:
+                    self._emit_separator(sep, include_sub=False)
 
             if closed_depth <= self._active_depth:
                 self._finalize_active_message()
                 self._active_msg = None
                 self._active_depth = 0
+        elif sep is not None:
+            self._page_lines.append(sep)
 
         if close_idx is not None:
             del self._tag_stack[close_idx:]
 
     def handle_data(self, data: str) -> None:
-        if self._ignore_depth > 0 or not data:
+        if self._ignore_depth > 0 or self._quote_depth > 0 or not data:
             return
         self._page_lines.append(data)
         if self._active_msg is not None:
             self._active_msg["raw_lines"].append(data)
             if self._sub_role is not None:
                 self._sub_buf.append(data)
+
+    def close(self) -> None:
+        super().close()
+        if self._active_msg is not None:
+            self._flush_sub_role()
+            self._finalize_active_message()
+            self._active_msg = None
+            self._active_depth = 0
 
     def _finalize_active_message(self) -> None:
         assert self._active_msg is not None
@@ -356,6 +598,10 @@ class _HTMLMailExtractor(HTMLParser):
         for line in raw_text.splitlines():
             clean = line.strip()
             if not clean:
+                continue
+            if _QUOTE_DIVIDER_RE.match(clean):
+                break
+            if clean.startswith(">") or _QUOTE_ATTRIBUTION_RE.match(clean):
                 continue
             m = _HEADER_LINE_RE.match(clean)
             if m:
@@ -367,8 +613,8 @@ class _HTMLMailExtractor(HTMLParser):
                     msg[key] = val
             else:
                 body_lines.append(clean)
-        body = "\n".join(msg["body_parts"]).strip() if msg["body_parts"] else "\n".join(body_lines).strip()
-        msg["body"] = body
+        raw_body = "\n".join(msg["body_parts"]).strip() if msg["body_parts"] else "\n".join(body_lines).strip()
+        msg["body"] = strip_quoted_reply_text(raw_body)
         self.messages.append(msg)
 
     def fallback_plain_header_messages(self) -> list[dict[str, Any]]:
@@ -378,6 +624,7 @@ class _HTMLMailExtractor(HTMLParser):
         body_lines: list[str] = []
         found: list[dict[str, Any]] = []
         seen_header = False
+        in_quoted_block = False
 
         def _flush() -> None:
             nonlocal cur, body_lines
@@ -396,6 +643,13 @@ class _HTMLMailExtractor(HTMLParser):
             line = raw_line.strip()
             if not line:
                 continue
+            if in_quoted_block:
+                continue
+            if seen_header and _QUOTE_DIVIDER_RE.match(line):
+                in_quoted_block = True
+                continue
+            if line.startswith(">") or _QUOTE_ATTRIBUTION_RE.match(line):
+                continue
             m = _HEADER_LINE_RE.match(line)
             if m:
                 key = m.group(1).lower().replace("-", "_")
@@ -411,17 +665,57 @@ class _HTMLMailExtractor(HTMLParser):
         return found
 
 
+def _resolve_thread_timestamps(
+    normalized: list[dict[str, Any]],
+) -> tuple[list[float | None], list[bool]]:
+    """Align naive timestamps to a consistent sibling timezone offset when available."""
+    parsed: list[tuple[datetime | None, bool]] = [
+        _parse_mail_datetime(m.get("date")) for m in normalized
+    ]
+    aware_offsets: set[timedelta] = set()
+    for dt, has_tz in parsed:
+        if dt is not None and has_tz:
+            off = dt.utcoffset()
+            if off is not None:
+                aware_offsets.add(off)
+
+    thread_tz = timezone(next(iter(aware_offsets))) if len(aware_offsets) == 1 else None
+    effective_ts: list[float | None] = []
+    explicit_tz_flags: list[bool] = []
+
+    for m, (dt, has_tz) in zip(normalized, parsed):
+        if dt is not None:
+            if has_tz:
+                effective_ts.append(dt.timestamp())
+                explicit_tz_flags.append(True)
+            elif thread_tz is not None:
+                effective_ts.append(dt.replace(tzinfo=thread_tz).timestamp())
+                explicit_tz_flags.append(False)
+            else:
+                effective_ts.append(dt.replace(tzinfo=timezone.utc).timestamp())
+                explicit_tz_flags.append(False)
+        elif m.get("timestamp") is not None:
+            effective_ts.append(float(m["timestamp"]))
+            explicit_tz_flags.append(True)
+        else:
+            effective_ts.append(None)
+            explicit_tz_flags.append(False)
+    return effective_ts, explicit_tz_flags
+
+
 def _order_thread_messages(normalized: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """Order thread deterministically: parent->child (In-Reply-To/References) + timestamp + appearance."""
     n = len(normalized)
     if n <= 1:
         return list(normalized)
 
+    effective_ts, explicit_tz_flags = _resolve_thread_timestamps(normalized)
+
     def _sort_key(idx: int) -> tuple[int, float, int]:
-        m = normalized[idx]
+        ts = effective_ts[idx]
         return (
-            0 if m["timestamp"] is not None else 1,
-            m["timestamp"] if m["timestamp"] is not None else 0.0,
+            0 if ts is not None else 1,
+            ts if ts is not None else 0.0,
             idx,
         )
 
@@ -437,10 +731,16 @@ def _order_thread_messages(normalized: list[dict[str, Any]]) -> list[dict[str, A
     def _add_edge(parent: int, child: int) -> None:
         if parent == child or child in adj[parent]:
             return
-        # Respect explicit timestamps if both messages have valid timestamps contradicting the link.
-        p_ts = normalized[parent]["timestamp"]
-        c_ts = normalized[child]["timestamp"]
-        if p_ts is not None and c_ts is not None and p_ts > c_ts:
+        # Respect explicit timestamps only when both endpoints have timezone-aware timestamps.
+        p_ts = effective_ts[parent]
+        c_ts = effective_ts[child]
+        if (
+            explicit_tz_flags[parent]
+            and explicit_tz_flags[child]
+            and p_ts is not None
+            and c_ts is not None
+            and p_ts > c_ts
+        ):
             return
         adj[parent].add(child)
         indegree[child] += 1
@@ -478,7 +778,10 @@ def _order_thread_messages(normalized: list[dict[str, Any]]) -> list[dict[str, A
         remaining.sort(key=_sort_key)
         ordered_indices.extend(remaining)
 
-    return [normalized[i] for i in ordered_indices]
+    return [
+        {**normalized[i], "timestamp": effective_ts[i]}
+        for i in ordered_indices
+    ]
 
 
 def build_thread_summary(raw_messages: list[dict[str, Any]]) -> dict[str, Any] | None:
@@ -525,7 +828,7 @@ def summarize_normalized_thread(normalized: list[dict[str, Any]]) -> dict[str, A
         "has_amendment": bool(amendment_messages),
         "amendment_messages": amendment_messages,
         "latest_message_id": latest["message_id"],
-        "reply_headers": build_reply_headers(latest),
+        "reply_headers": build_reply_headers(latest, thread_messages=messages),
         "messages": messages,
     }
 

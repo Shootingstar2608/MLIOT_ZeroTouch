@@ -879,6 +879,224 @@ async def test_email_fallback_plain_text_splits_when_from_precedes_message_id(ma
     assert "Đính chính giá mới 120." in mt["messages"][1]["body_preview"]
 
 
+# ---------------------------------------------------------------------------
+# Round 1: Cookie merging, case-insensitive header hygiene, redirect & pagination security
+# ---------------------------------------------------------------------------
+
+def _single_header_ci(headers: dict[str, str], name: str) -> str:
+    matches = [v for k, v in headers.items() if k.lower() == name.lower()]
+    assert len(matches) == 1, f"Expected exactly 1 {name!r} header, got keys {[k for k in headers if k.lower() == name.lower()]}"
+    return matches[0]
+
+
+def _parse_cookie_pairs(cookie_header: str) -> list[tuple[str, str]]:
+    pairs: list[tuple[str, str]] = []
+    for part in cookie_header.split(";"):
+        part = part.strip()
+        if not part or "=" not in part:
+            continue
+        k, v = part.split("=", 1)
+        pairs.append((k.strip(), v.strip()))
+    return pairs
+
+
+async def test_cookie_header_merges_caller_and_jar_with_case_insensitive_dedup(make_ctx):
+    seen_cookie_headers: list[dict[str, str]] = []
+
+    def handler(req):
+        seen_cookie_headers.append(dict(req["headers"]))
+        if req["target"] == "/login":
+            return 200, [
+                ("Content-Type", "text/plain"),
+                ("Set-Cookie", "sid=jar_fresh; Path=/"),
+                ("Set-Cookie", "jar_only=from_jar; Path=/"),
+            ], b"ok"
+        if req["target"] == "/orders":
+            return 200, [("Content-Type", "text/plain")], b"orders"
+        if req["target"] == "/refresh":
+            return 302, [
+                ("Location", "/after"),
+                ("Set-Cookie", "sid=rotated; Path=/"),
+            ], b""
+        if req["target"] == "/after":
+            return 200, [("Content-Type", "text/plain")], b"after"
+        raise AssertionError(req)
+
+    ctx = make_ctx(handler)
+    await request_page(ctx, "http://shop/login", allowed_hosts=["shop"], session_id="merge")
+
+    # Canonical "Cookie" header: jar overrides stale sid, preserves distinct caller cookies & '=' padding
+    r1 = await request_page(
+        ctx,
+        "http://shop/orders",
+        headers={"Cookie": "sid=caller_stale; caller_only=keep; token=abc=="},
+        allowed_hosts=["shop"],
+        session_id="merge",
+    )
+    assert r1["ok"] is True
+    pairs1 = _parse_cookie_pairs(_single_header_ci(seen_cookie_headers[-1], "Cookie"))
+    names1 = [k for k, _ in pairs1]
+    assert names1.count("sid") == 1
+    assert dict(pairs1) == {
+        "sid": "jar_fresh",
+        "jar_only": "from_jar",
+        "caller_only": "keep",
+        "token": "abc==",
+    }
+
+    # Lowercase "cookie" header: MUST NOT emit duplicate cookie + Cookie headers
+    r2 = await request_page(
+        ctx,
+        "http://shop/orders",
+        headers={"cookie": "sid=caller_stale; caller_only=keep"},
+        allowed_hosts=["shop"],
+        session_id="merge",
+    )
+    assert r2["ok"] is True
+    pairs2 = _parse_cookie_pairs(_single_header_ci(seen_cookie_headers[-1], "Cookie"))
+    assert [k for k, _ in pairs2].count("sid") == 1
+    assert dict(pairs2) == {
+        "sid": "jar_fresh",
+        "jar_only": "from_jar",
+        "caller_only": "keep",
+    }
+
+    # Same-origin redirect updates sid in jar while keeping distinct caller cookie
+    r3 = await request_page(
+        ctx,
+        "http://shop/refresh",
+        headers={"cookie": "sid=caller_stale; extra=stay"},
+        allowed_hosts=["shop"],
+        session_id="merge",
+    )
+    assert r3["ok"] is True and r3["final_url"] == "http://shop/after"
+    pairs3 = _parse_cookie_pairs(_single_header_ci(seen_cookie_headers[-1], "Cookie"))
+    assert [k for k, _ in pairs3].count("sid") == 1
+    assert dict(pairs3) == {
+        "sid": "rotated",
+        "jar_only": "from_jar",
+        "extra": "stay",
+    }
+
+
+@pytest.mark.parametrize(
+    "start_url,target_url,allowed_hosts,cookie_key,seed_target_jar",
+    [
+        ("http://api.local/start", "http://cdn.local/file", ["api.local", "cdn.local"], "Cookie", False),
+        ("http://api.local/start", "http://cdn.local/file", ["api.local", "cdn.local"], "cookie", False),
+        ("http://api.local/start", "http://cdn.local/file", ["api.local", "cdn.local"], "cookie", True),
+        ("http://api.local:8080/start", "http://api.local:9090/file", ["api.local:8080", "api.local:9090"], "COOKIE", False),
+        ("https://shop.local/start", "http://shop.local/plain", ["shop.local"], "Cookie", False),
+        ("https://shop.local:8443/start", "http://shop.local:8443/plain", ["shop.local:8443"], "cookie", False),
+    ],
+    ids=[
+        "cross-host-title",
+        "cross-host-lower",
+        "cross-host-lower-with-target-jar",
+        "cross-port-upper",
+        "https-downgrade-default-port",
+        "https-downgrade-same-port",
+    ],
+)
+async def test_cross_origin_and_https_downgrade_redirects_strip_cookie_header_any_casing(
+    make_ctx, start_url, target_url, allowed_hosts, cookie_key, seed_target_jar
+):
+    seen: list[dict[str, str]] = []
+
+    def handler(req):
+        if req["target"] == "/seed-cdn":
+            return 200, [("Content-Type", "text/plain"), ("Set-Cookie", "cdn_sid=ok; Path=/")], b"seeded"
+        seen.append(dict(req["headers"]))
+        if req["target"] == "/start":
+            return 302, [("Location", target_url)], b""
+        return 200, [("Content-Type", "text/plain")], b"done"
+
+    ctx = make_ctx(handler)
+    if seed_target_jar:
+        await request_page(ctx, "http://cdn.local/seed-cdn", allowed_hosts=allowed_hosts, session_id="redir")
+
+    res = await request_page(
+        ctx,
+        start_url,
+        headers={cookie_key: "caller_secret=topsecret", "Authorization": "Bearer secret-tok"},
+        allowed_hosts=allowed_hosts,
+        session_id="redir",
+    )
+    assert res["ok"] is True
+    assert len(seen) == 2
+    assert "caller_secret=topsecret" in _single_header_ci(seen[0], "Cookie")
+    assert _single_header_ci(seen[0], "Authorization") == "Bearer secret-tok"
+
+    hop1_auth = [k for k in seen[1] if k.lower() == "authorization"]
+    assert hop1_auth == []
+    hop1_cookies = [v for k, v in seen[1].items() if k.lower() == "cookie"]
+    if seed_target_jar:
+        assert hop1_cookies == ["cdn_sid=ok"]
+    else:
+        assert hop1_cookies == []
+
+
+async def test_lowercase_content_length_header_is_deduplicated_when_body_present(make_ctx):
+    seen: list[tuple[str, dict[str, str], bytes | None]] = []
+
+    def handler(req):
+        seen.append((req["target"], dict(req["headers"]), req["body"]))
+        if req["target"] == "/v1":
+            return 307, [("Location", "/v2")], b""
+        return 200, [("Content-Type", "application/json")], b'{"ok":true}'
+
+    ctx = make_ctx(handler)
+    res = await request_page(
+        ctx,
+        "http://shop/v1",
+        method="POST",
+        json_body={"a": 1},
+        headers={"content-length": "999"},
+        allowed_hosts=["shop"],
+    )
+    assert res["ok"] is True
+    assert len(seen) == 2
+    for target, hdrs, body in seen:
+        assert body == b'{"a":1}', target
+        assert _single_header_ci(hdrs, "Content-Length") == str(len(body))
+
+
+@pytest.mark.parametrize(
+    "next_href",
+    ["http://archive.local/items?page=2", "http://api.local/items?page=2"],
+    ids=["cross-host-pagination", "https-to-http-downgrade-pagination"],
+)
+async def test_pagination_cross_origin_and_downgrade_strip_auth_and_cookie_headers(make_ctx, next_href):
+    seen: list[tuple[str, str, dict[str, str]]] = []
+
+    def handler(req):
+        seen.append((req["scheme"], req["host"], dict(req["headers"])))
+        if req["target"] == "/items":
+            return 200, [
+                ("Content-Type", "text/html; charset=utf-8"),
+                ("Link", f'<{next_href}>; rel="next"'),
+            ], b"<p>Page 1</p>"
+        return 200, [("Content-Type", "text/html; charset=utf-8")], b"<p>Page 2</p>"
+
+    ctx = make_ctx(handler)
+    res = await request_page(
+        ctx,
+        "https://api.local/items",
+        headers={"Authorization": "Bearer secret", "cookie": "priv=1", "X-Trace": "t1"},
+        allowed_hosts=["api.local", "archive.local"],
+        follow_pagination=True,
+        max_pages=2,
+    )
+    assert res["ok"] is True
+    assert res["pages_fetched"] == 2
+    assert len(seen) == 2
+    assert _single_header_ci(seen[0][2], "Authorization") == "Bearer secret"
+    assert "priv=1" in _single_header_ci(seen[0][2], "Cookie")
+    assert seen[0][2].get("X-Trace") == "t1"
+    assert [k for k in seen[1][2] if k.lower() in {"authorization", "proxy-authorization", "cookie"}] == []
+    assert seen[1][2].get("X-Trace") == "t1"
+
+
 
 
 

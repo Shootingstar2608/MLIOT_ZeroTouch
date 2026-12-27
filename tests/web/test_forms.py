@@ -1,7 +1,10 @@
 """Offline behavior tests for kit/team_agent/web/forms.py."""
 from __future__ import annotations
 
+import unicodedata
 import urllib.parse
+
+import pytest
 
 from team_agent.web.forms import submit_form
 
@@ -331,6 +334,195 @@ async def test_submit_form_preserves_in_reply_to_and_references_per_rfc5322(make
     assert r3["ok"] is False
     assert r3["error"]["code"] == "WEB_REPLY_FIELD_NOT_FOUND"
     assert len(captured) == 2
+
+
+# ---------------------------------------------------------------------------
+# Round 3: Hidden+checkbox pairs, outcome classification, and unknown fields
+# ---------------------------------------------------------------------------
+
+@pytest.mark.parametrize(
+    "form_body_html",
+    [
+        '<input type="hidden" name="active" value="0">'
+        '<input type="checkbox" name="active" value="1">'
+        '<input type="hidden" name="flag" value="false">'
+        '<input type="checkbox" name="flag" value="true">',
+        '<input type="checkbox" name="active" value="1" checked>'
+        '<input type="hidden" name="active" value="0">'
+        '<input type="checkbox" name="flag" value="true" checked>'
+        '<input type="hidden" name="flag" value="false">',
+    ],
+    ids=["hidden-before-checkbox", "checkbox-before-hidden"],
+)
+async def test_submit_form_hidden_plus_checkbox_same_name_pair_boolean_overrides(make_ctx, form_body_html):
+    html = (
+        f'<form action="/settings" method="post">{form_body_html}'
+        '<button type="submit">Save</button></form>'
+    ).encode("utf-8")
+    captured: list[list[tuple[str, str]]] = []
+
+    def handler(req):
+        if req["method"] == "GET":
+            return 200, [("Content-Type", "text/html; charset=utf-8")], html
+        captured.append(urllib.parse.parse_qsl(req["body"].decode("utf-8"), keep_blank_values=True))
+        return 200, [("Content-Type", "text/html; charset=utf-8")], b"<p>Saved</p>"
+
+    ctx = make_ctx(handler)
+
+    # Checked via boolean True: must submit checkbox value ("1"/"true") and NEVER stringify Python "True"
+    r_true = await submit_form(
+        ctx,
+        "http://shop.local/settings",
+        {"active": True, "flag": True},
+        allowed_hosts=["shop.local"],
+    )
+    assert r_true["ok"] is True
+    active_true_vals = [v for k, v in captured[-1] if k == "active"]
+    flag_true_vals = [v for k, v in captured[-1] if k == "flag"]
+    assert active_true_vals in (["1"], ["0", "1"])
+    assert flag_true_vals in (["true"], ["false", "true"])
+
+    # Unchecked via boolean False: must submit ONLY hidden fallback ("0"/"false"), NEVER "False" or checkbox value
+    r_false = await submit_form(
+        ctx,
+        "http://shop.local/settings",
+        {"active": False, "flag": False},
+        allowed_hosts=["shop.local"],
+    )
+    assert r_false["ok"] is True
+    assert [v for k, v in captured[-1] if k == "active"] == ["0"]
+    assert [v for k, v in captured[-1] if k == "flag"] == ["false"]
+
+
+@pytest.mark.parametrize(
+    "alert_text,expected_outcome",
+    [
+        ("Đã lưu thành công, không có lỗi.", "response_received_unverified"),
+        ("Hoàn tất xử lý, 0 errors.", "response_received_unverified"),
+        ("Saved successfully with no errors.", "response_received_unverified"),
+        ("Không phát hiện lỗi nào.", "response_received_unverified"),
+        ("Sai định dạng ngày tháng.", "validation_errors_detected"),
+        ("Mã đơn hàng đã tồn tại.", "validation_errors_detected"),
+        ("Không tìm thấy bản ghi tương ứng.", "validation_errors_detected"),
+        ("Vượt quá hạn mức cho phép.", "validation_errors_detected"),
+        ("Không được phép thao tác này.", "validation_errors_detected"),
+        (unicodedata.normalize("NFD", "Sai định dạng ngày tháng."), "validation_errors_detected"),
+    ],
+)
+async def test_submit_form_outcome_classification_negated_success_and_vietnamese_error_alerts(
+    make_ctx, alert_text, expected_outcome
+):
+    form_html = (
+        '<form action="/save" method="post"><input name="x" value="1"><button type="submit">Save</button></form>'
+    ).encode("utf-8")
+    resp_html = f'<html><body><div class="alert">{alert_text}</div></body></html>'.encode("utf-8")
+
+    def handler(req):
+        if req["method"] == "GET":
+            return 200, [("Content-Type", "text/html; charset=utf-8")], form_html
+        return 200, [("Content-Type", "text/html; charset=utf-8")], resp_html
+
+    res = await submit_form(make_ctx(handler), "http://shop.local/form", {"x": "2"}, allowed_hosts=["shop.local"])
+    assert res["ok"] is True
+    assert res["outcome_observed"] == expected_outcome
+
+
+async def test_submit_form_outcome_mixed_benign_and_real_error_alerts_detects_validation_error(make_ctx):
+    form_html = (
+        '<form action="/save" method="post"><input name="x" value="1"><button type="submit">Save</button></form>'
+    ).encode("utf-8")
+    benign_only = b'<html><body><div class="alert">Ki\xe1\xbb\x83m tra c\xc3\xba ph\xc3\xa1p xong, 0 errors.</div></body></html>'
+    mixed = (
+        '<html><body>'
+        '<div class="alert">Kiểm tra cú pháp xong, 0 errors.</div>'
+        '<div class="alert">Mã đơn hàng đã tồn tại.</div>'
+        '</body></html>'
+    ).encode("utf-8")
+
+    # Benign alert alone must NOT be classified as validation error
+    r_benign = await submit_form(
+        make_ctx(lambda req: (200, [("Content-Type", "text/html; charset=utf-8")], form_html if req["method"] == "GET" else benign_only)),
+        "http://shop.local/form",
+        {"x": "2"},
+        allowed_hosts=["shop.local"],
+    )
+    assert r_benign["ok"] is True
+    assert r_benign["outcome_observed"] == "response_received_unverified"
+
+    # Benign alert paired with genuine Vietnamese error alert MUST classify as validation error
+    r_mixed = await submit_form(
+        make_ctx(lambda req: (200, [("Content-Type", "text/html; charset=utf-8")], form_html if req["method"] == "GET" else mixed)),
+        "http://shop.local/form",
+        {"x": "2"},
+        allowed_hosts=["shop.local"],
+    )
+    assert r_mixed["ok"] is True
+    assert r_mixed["outcome_observed"] == "validation_errors_detected"
+
+
+async def test_submit_form_surfaces_unknown_fields_without_flagging_disabled_or_reply_aliases(make_ctx):
+    form_html = (
+        '<form action="/contact" method="post">'
+        '<input type="hidden" name="In-Reply-To" value="<m1@mail.local>">'
+        '<input name="customer" value="">'
+        '<input name="email" value="">'
+        '<input name="locked" value="fixed" disabled>'
+        '<button type="submit">Send</button>'
+        '</form>'
+    ).encode("utf-8")
+
+    def handler(req):
+        if req["method"] == "GET":
+            return 200, [("Content-Type", "text/html; charset=utf-8")], form_html
+        return 200, [("Content-Type", "text/html; charset=utf-8")], b"<p>OK</p>"
+
+    ctx = make_ctx(handler)
+    r_typo = await submit_form(
+        ctx,
+        "http://shop.local/contact",
+        {"customer": "An", "emial": "a@b.com", "locked": "override", "in_reply_to": "<m2@mail.local>"},
+        allowed_hosts=["shop.local"],
+    )
+    assert r_typo["ok"] is True
+    assert r_typo.get("unknown_fields") == ["emial"]
+    assert r_typo.get("skipped_disabled_fields") == ["locked"]
+
+    r_clean = await submit_form(
+        ctx,
+        "http://shop.local/contact",
+        {"customer": "An", "email": "a@b.com"},
+        allowed_hosts=["shop.local"],
+    )
+    assert r_clean["ok"] is True
+    assert not r_clean.get("unknown_fields")
+
+
+async def test_submit_form_matches_submitter_with_inline_markup_label(make_ctx):
+    form_html = (
+        '<form action="/order" method="post">'
+        '<input name="note" value="">'
+        '<button type="submit" name="op" value="cancel">H<span>ủ</span>y</button>'
+        '<button type="submit" name="op" value="send">G<span>ử</span>i đơn</button>'
+        '</form>'
+    ).encode("utf-8")
+    captured: list[dict] = []
+
+    def handler(req):
+        if req["method"] == "GET":
+            return 200, [("Content-Type", "text/html; charset=utf-8")], form_html
+        captured.append(req)
+        return 200, [("Content-Type", "text/html; charset=utf-8")], b"<p>Sent</p>"
+
+    res = await submit_form(
+        make_ctx(handler),
+        "http://shop.local/order",
+        {"note": "OK"},
+        submitter="Gửi đơn",
+        allowed_hosts=["shop.local"],
+    )
+    assert res["ok"] is True
+    assert len(captured) == 1
+    assert b"op=send" in captured[0]["body"]
 
 
 

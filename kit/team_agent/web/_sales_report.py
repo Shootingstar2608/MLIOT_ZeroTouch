@@ -2,14 +2,47 @@
 
 from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
-from datetime import date
+from datetime import date, datetime
 from html.parser import HTMLParser
 import json
 from pathlib import Path
 import re
 import tempfile
 import time
+import unicodedata
 from urllib.parse import urljoin, urlsplit
+
+_SALES_VOID_TAGS = frozenset({
+    "area", "base", "br", "col", "embed", "hr", "img", "input",
+    "link", "meta", "param", "source", "track", "wbr",
+})
+_SALES_IGNORED_TAGS = frozenset({"script", "style", "template"})
+_SALES_CELL_BREAK_TAGS = frozenset({"br", "p", "div", "li", "hr"})
+_SALES_DISABLED_CLASSES = frozenset({"disabled", "is-disabled"})
+_SALES_NON_NAVIGABLE_SCHEMES = ("javascript:", "mailto:", "tel:", "data:", "vbscript:")
+_SALES_NEXT_TEXT_RE = re.compile(
+    r"^(?:(?:trang\s+sau|tiếp(?:\s+theo)?|sau|next(?:\s+page)?)(?:\s*[›»→>]+)?|[›»→>]+)$",
+    re.IGNORECASE,
+)
+
+
+def _sales_nfc(text):
+    return unicodedata.normalize("NFC", text)
+
+
+def _sales_is_disabled(attrs):
+    if "disabled" in attrs:
+        return True
+    if attrs.get("aria-disabled", "").strip().lower() == "true":
+        return True
+    return any(tok in _SALES_DISABLED_CLASSES for tok in attrs.get("class", "").lower().split())
+
+
+def _sales_is_non_navigable(href):
+    raw = (href or "").strip()
+    if not raw or raw.startswith("#"):
+        return True
+    return raw.lower().startswith(_SALES_NON_NAVIGABLE_SCHEMES)
 
 
 class SalesTables(HTMLParser):
@@ -17,46 +50,184 @@ class SalesTables(HTMLParser):
         super().__init__(convert_charrefs=True)
         self.tables = []
         self.links = []
-        self.table = self.row = self.cell = self.anchor = None
+        self.next_href = None
+        self.base_href = None
+        self._table_stack = []
+        self._tag_stack = []
+        self._disabled_depths = []
+        self._ignore_depth = 0
+        self.anchor = None
         self.feed(html)
         self.close()
 
+    def _close_cell(self, tbl):
+        if tbl["cur_cell"] is not None and tbl["cur_row"] is not None:
+            cell_text = _sales_nfc(" ".join("".join(tbl["cur_cell"]).split()))
+            tbl["cur_row"][0].append(cell_text)
+            tbl["cur_cell"] = None
+
+    def _close_row(self, tbl):
+        self._close_cell(tbl)
+        if tbl["cur_row"] is not None:
+            cells, links = tbl["cur_row"]
+            if cells or links:
+                tbl["rows"].append((cells, links))
+            tbl["cur_row"] = None
+
+    def _close_table(self):
+        if not self._table_stack:
+            return
+        tbl = self._table_stack.pop()
+        self._close_row(tbl)
+        if tbl["rows"]:
+            self.tables.append(tbl["rows"])
+            if self._table_stack:
+                parent = self._table_stack[-1]
+                if parent["cur_cell"] is not None:
+                    for row_cells, row_links in tbl["rows"]:
+                        for cell_val in row_cells:
+                            if cell_val:
+                                parent["cur_cell"].append(" ")
+                                parent["cur_cell"].append(cell_val)
+                                parent["cur_cell"].append(" ")
+                        if parent["cur_row"] is not None:
+                            parent["cur_row"][1].extend(row_links)
+
+    def _close_anchor(self):
+        if self.anchor is None:
+            return
+        href, rel, disabled, non_navigable, text_parts = self.anchor
+        self.anchor = None
+        label = _sales_nfc(" ".join("".join(text_parts).split()))
+        self.links.append((label, href))
+        if self._table_stack and self._table_stack[-1]["cur_row"] is not None:
+            self._table_stack[-1]["cur_row"][1].append(href)
+        if not disabled and not non_navigable and self.next_href is None:
+            rel_tokens = set(rel.split())
+            if "next" in rel_tokens or _SALES_NEXT_TEXT_RE.match(label):
+                self.next_href = href
+
     def handle_data(self, data):
-        if self.cell is not None:
-            self.cell.append(data)
+        if self._ignore_depth > 0 or not data:
+            return
+        if self._table_stack and self._table_stack[-1]["cur_cell"] is not None:
+            self._table_stack[-1]["cur_cell"].append(data)
         if self.anchor is not None:
-            self.anchor[1].append(data)
+            self.anchor[4].append(data)
+
+    def handle_starttag(self, tag, attrs_list):
+        tag = tag.lower()
+        if self._ignore_depth > 0:
+            if tag in _SALES_IGNORED_TAGS:
+                self._ignore_depth += 1
+            return
+        if tag in _SALES_IGNORED_TAGS:
+            self._ignore_depth = 1
+            return
+
+        attrs = {k.lower(): ("" if v is None else v) for k, v in attrs_list if k}
+        is_void = tag in _SALES_VOID_TAGS
+        if not is_void:
+            self._tag_stack.append(tag)
+        depth = len(self._tag_stack)
+
+        if not is_void and _sales_is_disabled(attrs):
+            self._disabled_depths.append(depth)
+
+        if tag == "base" and self.base_href is None and "href" in attrs:
+            self.base_href = attrs["href"].strip()
+            return
+
+        if tag == "link" and "href" in attrs:
+            raw_href = attrs["href"].strip()
+            rel_tokens = set(attrs.get("rel", "").lower().split())
+            if (
+                "next" in rel_tokens
+                and self.next_href is None
+                and not _sales_is_disabled(attrs)
+                and not _sales_is_non_navigable(raw_href)
+            ):
+                self.next_href = raw_href
+            return
+
+        if tag == "table":
+            self._table_stack.append({"rows": [], "cur_row": None, "cur_cell": None})
+            return
+
+        if self._table_stack:
+            tbl = self._table_stack[-1]
+            if tag in {"thead", "tbody", "tfoot"}:
+                self._close_row(tbl)
+            elif tag == "tr":
+                self._close_row(tbl)
+                tbl["cur_row"] = ([], [])
+            elif tag in {"td", "th"}:
+                if tbl["cur_row"] is None:
+                    tbl["cur_row"] = ([], [])
+                else:
+                    self._close_cell(tbl)
+                tbl["cur_cell"] = []
+            elif tag in _SALES_CELL_BREAK_TAGS and tbl["cur_cell"] is not None:
+                tbl["cur_cell"].append(" ")
+
+        if tag == "a" and "href" in attrs:
+            raw_href = attrs["href"].strip()
+            if raw_href:
+                self._close_anchor()
+                is_disabled = _sales_is_disabled(attrs) or bool(self._disabled_depths)
+                self.anchor = (
+                    raw_href,
+                    attrs.get("rel", "").lower(),
+                    is_disabled,
+                    _sales_is_non_navigable(raw_href),
+                    [],
+                )
 
     def handle_endtag(self, tag):
-        if tag == "a" and self.anchor is not None:
-            href, text = self.anchor
-            self.links.append((" ".join("".join(text).split()), href))
-            if self.row is not None:
-                self.row[1].append(href)
-            self.anchor = None
-        elif tag in {"td", "th"} and self.cell is not None:
-            self.row[0].append(" ".join("".join(self.cell).split()))
-            self.cell = None
-        elif tag == "tr" and self.row is not None:
-            self.table.append(self.row)
-            self.row = None
-        elif tag == "table" and self.table is not None:
-            self.tables.append(self.table)
-            self.table = None
+        tag = tag.lower()
+        if tag in _SALES_VOID_TAGS:
+            return
+        if self._ignore_depth > 0:
+            if tag in _SALES_IGNORED_TAGS:
+                self._ignore_depth -= 1
+            return
+
+        if tag in self._tag_stack:
+            close_idx = len(self._tag_stack) - 1 - self._tag_stack[::-1].index(tag)
+            closed_depth = close_idx + 1
+        else:
+            close_idx = None
+            closed_depth = len(self._tag_stack) + 1
+
+        if tag == "a":
+            self._close_anchor()
+        elif self._table_stack:
+            tbl = self._table_stack[-1]
+            if tag in {"td", "th"}:
+                self._close_cell(tbl)
+            elif tag == "tr":
+                self._close_row(tbl)
+            elif tag in {"thead", "tbody", "tfoot"}:
+                self._close_row(tbl)
+            elif tag == "table":
+                self._close_table()
+            elif tag in _SALES_CELL_BREAK_TAGS and tbl["cur_cell"] is not None:
+                tbl["cur_cell"].append(" ")
+
+        while self._disabled_depths and self._disabled_depths[-1] >= closed_depth:
+            self._disabled_depths.pop()
+        if close_idx is not None:
+            del self._tag_stack[close_idx:]
 
     def handle_startendtag(self, tag, attrs):
         self.handle_starttag(tag, attrs)
         self.handle_endtag(tag)
 
-    def handle_starttag(self, tag, attrs):
-        if tag == "table":
-            self.table = []
-        elif tag == "tr" and self.table is not None:
-            self.row = ([], [])
-        elif tag in {"td", "th"} and self.row is not None:
-            self.cell = []
-        elif tag == "a" and (href := dict(attrs).get("href")):
-            self.anchor = (href, [])
+    def close(self):
+        super().close()
+        self._close_anchor()
+        while self._table_stack:
+            self._close_table()
 
     def records(self, *columns):
         for table in self.tables:
@@ -72,10 +243,36 @@ class SalesTables(HTMLParser):
 
 
 def _sales_amount(text):
-    amount = re.fullmatch(r"([0-9]+|[0-9]{1,3}(?:\.[0-9]{3})+)\s*(?:₫|đ|VND)?", text)
+    cleaned = re.sub(r"[\s\u00a0]+", " ", _sales_nfc(text)).strip()
+    amount = re.fullmatch(
+        r"([0-9]+|[0-9]{1,3}(?:\.[0-9]{3})+|[0-9]{1,3}(?:,[0-9]{3})+|[0-9]{1,3}(?: [0-9]{3})+)\s*(?:₫|đ|vnd)?",
+        cleaned,
+        re.IGNORECASE,
+    )
     if not amount:
         raise ValueError("Unrecognized money or quantity format.")
-    return int(amount[1].replace(".", ""))
+    return int(re.sub(r"[., ]", "", amount[1]))
+
+
+def _sales_date(text):
+    raw = _sales_nfc(text).strip()
+    if not raw:
+        raise ValueError("Empty date value.")
+    candidate = raw[:-1] + "+00:00" if raw.endswith(("Z", "z")) else raw
+    return datetime.fromisoformat(candidate).date()
+
+
+def _sales_origin_key(parts):
+    scheme = parts.scheme.lower()
+    host = (parts.hostname or "").lower()
+    port = parts.port if parts.port is not None else (443 if scheme == "https" else 80)
+    return (scheme, host, port)
+
+
+def _sales_canonical_url(url):
+    p = urlsplit(url)
+    path = p.path or "/"
+    return f"{p.scheme.lower()}://{p.netloc.lower()}{path}" + (f"?{p.query}" if p.query else "")
 
 
 def run_sales_report(spec, fetch):
@@ -83,35 +280,58 @@ def run_sales_report(spec, fetch):
     metrics = spec["metrics"]
     if len({metric["key"] for metric in metrics}) != len(metrics):
         raise ValueError("Report keys must be unique.")
-    as_of = date.fromisoformat(spec["as_of"])
+    as_of = _sales_date(spec["as_of"])
     close_day = spec["close_day"]
     eligible_tiers = set(spec["customer_tiers"])
     start = spec["start_url"]
-    origin = urlsplit(start)
+    origin_key = _sales_origin_key(urlsplit(start))
 
     def resolve(page, href):
-        target = urljoin(page, href)
+        target = urljoin(page, href.strip())
         parts = urlsplit(target)
-        if ((parts.scheme, parts.hostname, parts.port) != (origin.scheme, origin.hostname, origin.port)
+        if (_sales_origin_key(parts) != origin_key
                 or parts.username is not None or parts.password is not None):
             raise ValueError("Report link is outside the selected origin.")
         return target
 
+    def fetch_paginated_records(first_url, *columns, max_pages=50):
+        all_rows = []
+        visited = set()
+        current_url = first_url
+        for _ in range(max_pages):
+            canon = _sales_canonical_url(current_url)
+            if canon in visited:
+                break
+            visited.add(canon)
+            page_doc = SalesTables(fetch(current_url))
+            page_base = urljoin(current_url, page_doc.base_href) if page_doc.base_href else current_url
+            for row, anchors in page_doc.records(*columns):
+                all_rows.append((row, anchors, page_base))
+            if not page_doc.next_href:
+                break
+            next_url = resolve(page_base, page_doc.next_href)
+            if _sales_canonical_url(next_url) in visited:
+                break
+            current_url = next_url
+        return all_rows
+
     index = SalesTables(fetch(start))
+    index_base = urljoin(start, index.base_href) if index.base_href else start
     links = dict(index.links)
-    orders_url = resolve(start, links["Đơn hàng"])
-    order_rows = SalesTables(fetch(orders_url)).records(
+    orders_url = resolve(index_base, links["Đơn hàng"])
+    order_rows = fetch_paginated_records(
+        orders_url,
         "Mã đơn", "Mã khách", "Hạng khách", "Kênh", "Trạng thái", "Ngày giao",
     )
     orders = {}
-    for row, anchors in order_rows:
+    for row, anchors, page_base in order_rows:
         if row["Trạng thái"] != spec["delivered_status"]:
             continue
-        delivered = date.fromisoformat(row["Ngày giao"])
+        delivered = _sales_date(row["Ngày giao"])
         if delivered > as_of:
             continue
         identifier = row["Mã đơn"]
-        detail_links = {resolve(orders_url, href) for href in anchors
+        detail_links = {resolve(page_base, href) for href in anchors
                         if urlsplit(href).path.rstrip("/").rsplit("/", 1)[-1] == identifier}
         if identifier in orders or len(detail_links) != 1:
             raise ValueError("Order detail links are ambiguous.")
@@ -133,9 +353,9 @@ def run_sales_report(spec, fetch):
 
     refunds = []
     if any(m["kind"] in {"net_sales", "customer_above"} for m in metrics):
-        refunds_url = resolve(start, links["Phiếu hoàn tiền"])
-        for row, _ in SalesTables(fetch(refunds_url)).records("Đơn", "Số tiền", "Tạo lúc"):
-            created = date.fromisoformat(row["Tạo lúc"][:10])
+        refunds_url = resolve(index_base, links["Phiếu hoàn tiền"])
+        for row, _, _ in fetch_paginated_records(refunds_url, "Đơn", "Số tiền", "Tạo lúc"):
+            created = _sales_date(row["Tạo lúc"])
             if created > as_of or row["Đơn"] not in orders:
                 continue
             day = orders[row["Đơn"]][0]
@@ -211,10 +431,19 @@ def run_sales_spec(spec, request, validate):
             remaining = deadline - time.monotonic()
             if remaining < 1:
                 raise ValueError("Sales report ran out of time while reading the source.")
-            result = request({"url": url, "method": "GET", "mode": "text",
-                              "allowed_hosts": [base["netloc_key"]], "follow_redirects": False,
-                              "headers": {"Cookie": cookie}, "cookie_dir": cookie_dir,
-                              "timeout_sec": min(remaining, 8), "max_bytes": 4 * 1024 * 1024})
+            result = request({
+                "url": url,
+                "method": "GET",
+                "mode": "text",
+                "allowed_hosts": [base["netloc_key"]],
+                "allowed_schemes": [base["scheme"]],
+                "follow_redirects": True,
+                "max_redirects": 5,
+                "headers": {"Cookie": cookie},
+                "cookie_dir": cookie_dir,
+                "timeout_sec": min(remaining, 8),
+                "max_bytes": 4 * 1024 * 1024,
+            })
             if (not result.get("ok") or result.get("status") != 200 or result.get("body_truncated")
                     or result.get("auth_required_suspected")):
                 raise ValueError("Report source returned an incomplete or unsuccessful response.")
