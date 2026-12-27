@@ -58,8 +58,11 @@ def model_factory(tmp_path):
             import json
             requests.append(json.loads(request.content))
             result = next(pending)
+            if isinstance(result, Exception):
+                raise result
             if isinstance(result, tuple):
-                return httpx.Response(result[0], json=result[1])
+                status, body, *headers = result
+                return httpx.Response(status, json=body, headers=headers[0] if headers else None)
             return httpx.Response(200, json=result)
 
         settings = settings or AgentSettings()

@@ -1,16 +1,67 @@
 """One async VNPT client per task; no hidden SDK retries or external models."""
 from __future__ import annotations
 
+import asyncio
 from dataclasses import dataclass
+from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
+import json
+import math
+from random import uniform
+from time import monotonic
 from typing import Any
 from urllib.parse import urlsplit
 
-from openai import AsyncOpenAI
+from openai import APITimeoutError, AsyncOpenAI, RateLimitError
 
 from .budget import TaskBudget
 from .config import ALLOWED_MODELS, AgentSettings
 from .contracts import ImageInput, ImageResult, ModelProtocolError
 from .trajectory import Trajectory
+
+_RATE_LIMIT_BACKOFF_SECONDS = (5, 15, 45)
+_MIN_RETRY_REQUEST_SECONDS = 2
+
+
+def _retry_after_seconds(error: RateLimitError) -> float | None:
+    headers = error.response.headers
+    for name, scale in (("retry-after-ms", 0.001), ("retry-after", 1)):
+        value = headers.get(name)
+        if not value:
+            continue
+        try:
+            seconds = float(value) * scale
+        except ValueError:
+            if name != "retry-after":
+                continue
+            try:
+                until = parsedate_to_datetime(value)
+                if until.tzinfo is None:
+                    until = until.replace(tzinfo=timezone.utc)
+                seconds = (until - datetime.now(timezone.utc)).total_seconds()
+            except (ValueError, TypeError, OverflowError):
+                continue
+        if math.isfinite(seconds) and seconds >= 0:
+            return seconds
+    return None
+
+
+def _request_size(messages: list[dict], tools: list[dict] | None) -> dict[str, int]:
+    image_count = 0
+    text_messages = []
+    for message in messages:
+        content = message.get("content")
+        if isinstance(content, list):
+            image_count += sum(part.get("type") == "image_url" for part in content)
+            content = [part for part in content if part.get("type") != "image_url"]
+            message = {**message, "content": content}
+        text_messages.append(message)
+    return {
+        "message_text_bytes": len(json.dumps(text_messages, ensure_ascii=False).encode("utf-8")),
+        "tool_schema_bytes": len(json.dumps(tools, ensure_ascii=False).encode("utf-8")) if tools else 0,
+        "image_count": image_count,
+    }
+
 
 @dataclass(frozen=True, slots=True)
 class Completion:
@@ -46,15 +97,14 @@ class VNPTModelClient:
                        force_tool: bool = False) -> Completion:
         kwargs: dict[str, Any] = {
             "model": self.models[0], "messages": messages,
-            "max_tokens": self._settings.max_tokens, "stream": False,
-            "timeout": self._budget.limit(self._settings.request_timeout_sec)}
+            "max_tokens": self._settings.max_tokens, "stream": False}
         if tools:
             kwargs.update(tools=tools, tool_choice="required" if force_tool else "auto",
                           parallel_tool_calls=False)
         if json_response:
             kwargs["response_format"] = {"type": "json_object"}
-        # SDK infrastructure exceptions intentionally retain their original class.
-        response = await self._client.chat.completions.create(**kwargs)
+        request_size = _request_size(messages, tools)
+        response, attempts = await self._request(kwargs, purpose, request_size)
         if not response.id or not response.choices:
             raise ModelProtocolError("Gateway response is missing an ID or choice")
         choice = response.choices[0]
@@ -64,12 +114,60 @@ class VNPTModelClient:
             response_id=response.id, model=kwargs["model"], message=raw,
             usage={k: int(usage.get(k, 0) or 0) for k in
                    ("prompt_tokens", "completion_tokens", "total_tokens")},
-            finish_reason=choice.finish_reason, purpose=purpose)
+            finish_reason=choice.finish_reason, purpose=purpose,
+            request={**request_size, "attempts": attempts})
         return Completion(response.id, raw, choice.finish_reason)
 
-    async def vision(self, images: list[ImageInput], prompt: str) -> ImageResult:
-        import json
+    async def _request(self, kwargs: dict[str, Any], purpose: str,
+                       request_size: dict[str, int]) -> tuple[Any, int]:
+        started = monotonic()
+        # Vision can run within a tool's own timeout. Share one request window
+        # across its attempts, including the waits between them.
+        window = (self._settings.request_timeout_sec if purpose == "vision"
+                  else self._budget.remaining_seconds())
+        rate_limits = 0
+        timeout_retried = False
+        for attempt in range(1, len(_RATE_LIMIT_BACKOFF_SECONDS) + 3):
+            timeout = self._budget.limit(self._settings.request_timeout_sec)
+            timeout = min(timeout, window - (monotonic() - started))
+            try:
+                response = await self._client.chat.completions.create(**kwargs, timeout=timeout)
+                return response, attempt
+            except (RateLimitError, APITimeoutError) as error:
+                elapsed = monotonic() - started
+                remaining = min(self._budget.remaining_seconds(), window - elapsed)
+                retry_after = None
+                delay = None
+                if isinstance(error, RateLimitError):
+                    kind = "model_rate_limit"
+                    retry_after = _retry_after_seconds(error)
+                    if rate_limits < len(_RATE_LIMIT_BACKOFF_SECONDS):
+                        delay = (max(0.5, retry_after) if retry_after is not None
+                                 else _RATE_LIMIT_BACKOFF_SECONDS[rate_limits] + uniform(0, 1))
+                    rate_limits += 1
+                else:
+                    kind = "model_timeout"
+                    if not timeout_retried:
+                        delay = 1 + uniform(0, 1)
+                        timeout_retried = True
+                if delay is None:
+                    reason = "retry_limit"
+                else:
+                    reason = "retry" if remaining >= delay + _MIN_RETRY_REQUEST_SECONDS else "deadline"
+                self._trajectory.record(
+                    kind, purpose=purpose, model=kwargs["model"], attempt=attempt,
+                    elapsed_seconds=round(elapsed, 3),
+                    remaining_seconds=round(max(remaining, 0), 3), retry_after_seconds=retry_after,
+                    delay_seconds=round(delay, 3) if delay is not None else None,
+                    outcome=reason, **request_size)
+                if reason != "retry":
+                    raise
+                await asyncio.sleep(delay)
+                if min(self._budget.remaining_seconds(), window - (monotonic() - started)) <= 0:
+                    raise
+        raise AssertionError("Model request loop exceeded the attempt limit")
 
+    async def vision(self, images: list[ImageInput], prompt: str) -> ImageResult:
         if not images:
             raise ValueError("Vision requires at least one runtime image")
         result = await self.complete([

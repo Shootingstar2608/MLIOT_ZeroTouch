@@ -134,6 +134,16 @@ def canned(task, monkeypatch, pages, total=None):
     return f"{task.root}/x.pdf"
 
 
+async def test_focused_scan_reads_multiple_pages_in_one_vision_request(task, monkeypatch):
+    path = canned(task, monkeypatch, [("", 1), ("", 1)])
+    task.replies = [ImageResult("[Trang 1 | vision]\nDA-123\n[Trang 2 | vision]\n✓")]
+    result = await read_pdf(task, path, focus="Mã dự án và dấu lưu hành")
+    [(images, prompt)] = task.vision_calls
+    assert len(images) == 2 and "Mã dự án" in prompt
+    assert result["unread_count"] == 0
+    assert [p["methods"] for p in result["pages"]] == [["vision"], ["vision"]]
+
+
 async def test_vision_pages_are_capped_and_the_rest_is_reported(task, monkeypatch):
     path = canned(task, monkeypatch, [("", 1)] * 8 + [("Scanned 09", 1), (LONG, 0)])
     result = await read_pdf(task, path)

@@ -11,14 +11,17 @@ from datetime import timezone
 import email.utils
 import hashlib
 import http.client
+from html.parser import HTMLParser
 import io
 import ipaddress
 import json
 import os
+from pathlib import Path
 import posixpath
 import re
 import ssl
 import sys
+import tempfile
 import time
 import unicodedata
 import urllib.parse
@@ -45,6 +48,9 @@ _LOGIN_QUERY_KEYS = frozenset({"next", "redirect", "return", "return_to", "retur
 _REDIRECT_STATUSES = frozenset({301, 302, 303, 307, 308})
 _DEFAULT_COOKIE_DIR = "/tmp/team_agent_web_sessions"
 _DEFAULT_ATTACHMENT_DIR = "/tmp/team_agent_web_attachments"
+MAX_BATCH_URLS = 128
+_MAX_BATCH_LIST_BYTES = 256 * 1024
+_LARGE_HTML_BYTES = 16_384
 
 
 def nfc(text: str) -> str:
@@ -485,12 +491,33 @@ def _error_payload(code: str, message: str, retryable: bool, **extra: Any) -> di
     return out
 
 
+def _save_response_bytes(body: bytes, *, directory: str, session_id: str,
+                         digest: str, extension: str) -> str:
+    safe_session = re.sub(r"[^A-Za-z0-9_.-]", "_", session_id or "default")[:64]
+    if safe_session in {"", ".", ".."}:
+        safe_session = "default"
+    target_dir = os.path.join(directory, safe_session)
+    os.makedirs(target_dir, exist_ok=True)
+    saved_path = os.path.join(target_dir, f"{digest[:16]}{extension}")
+    temporary = f"{saved_path}.tmp.{os.getpid()}.{time.monotonic_ns()}"
+    try:
+        with open(temporary, "wb") as stream:
+            stream.write(body)
+        os.replace(temporary, saved_path)
+    finally:
+        if os.path.exists(temporary):
+            os.unlink(temporary)
+    return saved_path
+
+
 def run_http_spec(
     spec: dict[str, Any],
     *,
     connection_factory: Callable[[str, str, int | None, float], Any] | None = None,
 ) -> dict[str, Any]:
-    """Execute one HTTP request spec with RFC 6265 cookies and RFC 9110 redirects."""
+    """Execute HTTP requests in the task container with the existing cookie policy."""
+    if spec.get("mode") == "batch":
+        return _run_read_batch(spec, connection_factory)
     url = nfc(str(spec.get("url", "")))
     method = str(spec.get("method", "GET")).upper()
     allowed_hosts = spec.get("allowed_hosts")
@@ -693,9 +720,10 @@ def run_http_spec(
                     size_bytes = len(decoded_bytes)
                     saved_path: str | None = None
                     content_disposition = raw_headers.get("Content-Disposition") or ""
-                    if bool(spec.get("save_to_tmp", True)) and size_bytes > 0:
-                        att_dir = str(spec.get("attachment_dir") or _DEFAULT_ATTACHMENT_DIR)
-                        safe_sess = re.sub(r"[^A-Za-z0-9_.-]", "_", session_id or "default")[:64] or "default"
+                    save = bool(spec.get("save_to_tmp", True)) and size_bytes > 0
+                    if spec.get("success_only") and (not 200 <= status < 300 or auth_suspected):
+                        save = False
+                    if save:
                         safe_ext = _infer_saved_extension(
                             decoded_bytes,
                             content_disposition,
@@ -703,21 +731,10 @@ def run_http_spec(
                             content_type,
                             str(spec.get("save_ext_hint") or ""),
                         )
-                        target_dir = os.path.join(att_dir, safe_sess)
-                        os.makedirs(target_dir, exist_ok=True)
-                        saved_path = os.path.join(target_dir, f"{sha256_hex[:16]}{safe_ext}")
-                        tmp_att = f"{saved_path}.tmp.{os.getpid()}.{time.monotonic_ns()}"
-                        try:
-                            with open(tmp_att, "wb") as afh:
-                                afh.write(decoded_bytes)
-                                afh.flush()
-                            os.replace(tmp_att, saved_path)
-                        finally:
-                            if os.path.exists(tmp_att):
-                                try:
-                                    os.unlink(tmp_att)
-                                except OSError:
-                                    pass
+                        saved_path = _save_response_bytes(
+                            decoded_bytes, directory=spec.get("attachment_dir") or _DEFAULT_ATTACHMENT_DIR,
+                            session_id=session_id, digest=sha256_hex, extension=safe_ext,
+                        )
                     return {
                         "ok": True,
                         "url": url,
@@ -729,7 +746,8 @@ def run_http_spec(
                         "size_bytes": size_bytes,
                         "sha256": sha256_hex,
                         "saved_path": saved_path,
-                        "body_b64": base64.b64encode(decoded_bytes).decode("ascii"),
+                        **({"body_b64": base64.b64encode(decoded_bytes).decode("ascii")}
+                           if spec.get("include_body", True) else {}),
                         "redirect_chain": redirect_chain,
                         "cookies_sent": cookies_sent,
                         "cookies_received": cookies_received,
@@ -742,6 +760,18 @@ def run_http_spec(
                 except LookupError:
                     body_text = nfc(decoded_bytes.decode("utf-8", errors="replace"))
 
+                saved_html = {}
+                if (spec.get("save_large_html") and cur_method == "GET" and 200 <= status < 300
+                        and not truncated and not auth_suspected and len(decoded_bytes) >= _LARGE_HTML_BYTES
+                        and content_type.split(";", 1)[0].strip().lower() in {"text/html", "application/xhtml+xml"}):
+                    try:
+                        saved_html["saved_path"] = _save_response_bytes(
+                            decoded_bytes, directory=spec.get("attachment_dir") or _DEFAULT_ATTACHMENT_DIR,
+                            session_id=session_id, digest=hashlib.sha256(decoded_bytes).hexdigest(), extension=".html",
+                        )
+                    except OSError:
+                        pass  # An unavailable scratch file must not discard the fetched page.
+
                 return {
                     "ok": True,
                     "url": url,
@@ -751,6 +781,7 @@ def run_http_spec(
                     "headers": resp_headers,
                     "body_text": body_text,
                     "body_truncated": truncated,
+                    **saved_html,
                     "redirect_chain": redirect_chain,
                     "cookies_sent": cookies_sent,
                     "cookies_received": cookies_received,
@@ -781,7 +812,158 @@ def run_http_spec(
     return _error_payload("WEB_TOO_MANY_REDIRECTS", "Redirect limit reached.", False)
 
 
-def _main() -> None:
+class _ListingLinks(HTMLParser):
+    def __init__(self) -> None:
+        super().__init__()
+        self.rows = []
+        self.links = []
+        self.base_href = None
+
+    def handle_starttag(self, tag, attrs):
+        if tag == "tr":
+            self.rows.append(([], []))
+        elif tag in {"a", "base"}:
+            href = dict(attrs).get("href")
+            if href and tag == "base" and self.base_href is None:
+                self.base_href = href
+            elif href and tag == "a":
+                if self.rows:
+                    self.rows[-1][1].append(href)
+                else:
+                    self.links.append(("", href))
+
+    def handle_data(self, data):
+        if self.rows:
+            self.rows[-1][0].append(data)
+
+    def handle_endtag(self, tag):
+        if tag == "tr" and self.rows:
+            text, links = self.rows.pop()
+            row = nfc(" ".join(" ".join(text).split())).casefold()
+            self.links.extend((row, href) for href in links)
+
+
+def _select_listing_urls(spec: dict[str, Any], base: dict[str, Any]) -> list[str]:
+    selection = spec["listing"]
+    root = Path(spec.get("attachment_dir", _DEFAULT_ATTACHMENT_DIR)).resolve()
+    path = Path(selection["saved_path"]).resolve(strict=True)
+    if not path.is_relative_to(root) or not path.is_file():
+        raise ValueError("Expected an HTML file saved by the Web tools.")
+    with path.open("rb") as stream:
+        raw = stream.read(4 * 1024 * 1024 + 1)
+    if len(raw) > 4 * 1024 * 1024:
+        raise ValueError("Saved listing exceeds 4 MiB.")
+    parser = _ListingLinks()
+    parser.feed(raw.decode("utf-8-sig", errors="replace"))
+    parser.close()
+    document_base = urllib.parse.urljoin(base["canonical"], parser.base_href or "")
+    terms = [nfc(" ".join(term.split())).casefold() for term in selection.get("row_contains", [])]
+    prefix = selection["path_prefix"]
+    urls = {}
+    for row, href in parser.links:
+        if not all(term in row for term in terms):
+            continue
+        try:
+            target, _ = validate_url(urllib.parse.urljoin(document_base, href), [base["netloc_key"]])
+        except ValueError:
+            continue
+        if target and target["scheme"] == base["scheme"] and target["path"].startswith(prefix):
+            urls.setdefault(target["target"], target["canonical"])
+    return list(urls.values())
+
+
+def _run_read_batch(spec: dict[str, Any], connection_factory) -> dict[str, Any]:
+    deadline = time.monotonic() + float(spec["timeout_sec"])
+    base_url = spec["base_url"]
+    base, error = validate_url(base_url, spec.get("allowed_hosts"))
+    if base is None:
+        return _error_payload("WEB_ALLOWLIST_BLOCKED", error or "Invalid base URL.", False)
+    if base["host"].rstrip(".") == "gui.local":
+        return _error_payload("WEB_ALLOWLIST_BLOCKED", "Use the desktop tools for the GUI service.", False)
+
+    urls = spec.get("urls")
+    selection_report = {}
+    if selection := spec.get("listing"):
+        try:
+            matches = _select_listing_urls(spec, base)
+        except (OSError, RuntimeError, ValueError) as exc:
+            return _error_payload("WEB_INVALID_LISTING", str(exc), False)
+        offset = selection.get("offset", 0)
+        urls = matches[offset:offset + selection.get("limit", MAX_BATCH_URLS)]
+        if not urls:
+            return _error_payload("WEB_NO_MATCHING_LINKS", "No selected detail links at this offset.", False)
+        next_offset = offset + len(urls)
+        selection_report = {"matched_count": len(matches), "offset": offset,
+                            "next_offset": next_offset if next_offset < len(matches) else None}
+    if list_path := spec.get("urls_file"):
+        try:
+            path = Path(list_path).resolve(strict=True)
+            if not path.is_relative_to("/tmp") or not path.is_file():
+                raise ValueError("Expected a regular URL-list file under /tmp.")
+            with path.open("rb") as stream:
+                raw = stream.read(_MAX_BATCH_LIST_BYTES + 1)
+            if len(raw) > _MAX_BATCH_LIST_BYTES:
+                raise ValueError("URL-list file exceeds 256 KiB.")
+            urls = json.loads(raw)
+        except (OSError, RuntimeError, ValueError) as exc:
+            return _error_payload("WEB_INVALID_URL_LIST", str(exc), False)
+    if (not isinstance(urls, list) or not 1 <= len(urls) <= MAX_BATCH_URLS
+            or any(not isinstance(url, str) or not 0 < len(url) <= 2048 for url in urls)):
+        return _error_payload("WEB_INVALID_URL_LIST", f"Provide 1 to {MAX_BATCH_URLS} URLs.", False)
+
+    # Preflight the whole list before sending any credentials. Scope requests to
+    # the observed page's origin, including its scheme and effective port.
+    prepared = {}
+    for url in urls:
+        try:
+            absolute = urllib.parse.urljoin(base_url, url)
+            parsed, _ = validate_url(absolute, [base["netloc_key"]])
+        except ValueError:
+            parsed = None
+        if parsed is None or parsed["scheme"] != base["scheme"]:
+            return _error_payload("WEB_ALLOWLIST_BLOCKED", "All batch URLs must share the base origin.", False)
+        prepared.setdefault(parsed["target"], parsed["canonical"])
+
+    records = []
+    for url in prepared.values():
+        remaining = deadline - time.monotonic()
+        if remaining < 0.5:
+            break
+        result = run_http_spec({
+            "mode": "attachment", "method": "GET", "url": url,
+            "headers": spec.get("headers"), "session_id": spec.get("session_id", "default"),
+            "cookie_dir": spec.get("cookie_dir", _DEFAULT_COOKIE_DIR),
+            "attachment_dir": spec.get("attachment_dir", _DEFAULT_ATTACHMENT_DIR),
+            "allowed_hosts": [base["netloc_key"]], "follow_redirects": False,
+            "timeout_sec": min(remaining, 5.0), "max_bytes": 2 * 1024 * 1024,
+            "include_body": False, "success_only": True,
+        }, connection_factory=connection_factory)
+        record = {"url": url, "status": result.get("status"), "saved_path": result.get("saved_path")}
+        if record["saved_path"]:
+            record.update(size_bytes=result["size_bytes"], sha256=result["sha256"],
+                          content_type=result["content_type"])
+        else:
+            record["error_code"] = (result.get("error") or {}).get("code") or (
+                "WEB_AUTH_REQUIRED" if result.get("auth_required_suspected") else "WEB_NO_SAVED_BODY")
+        records.append(record)
+
+    succeeded = sum(bool(record["saved_path"]) for record in records)
+    manifest_root = spec.get("attachment_dir", _DEFAULT_ATTACHMENT_DIR)
+    os.makedirs(manifest_root, exist_ok=True)
+    report = {
+        **selection_report,
+        "requested_count": len(prepared), "saved_count": succeeded,
+        "failed_count": len(records) - succeeded, "unattempted_count": len(prepared) - len(records),
+    }
+    with tempfile.NamedTemporaryFile(mode="w", dir=manifest_root, prefix="batch-", suffix=".json",
+                                     encoding="utf-8", delete=False) as manifest:
+        json.dump({**report, "items": records,
+                   "unattempted_urls": list(prepared.values())[len(records):]},
+                  manifest, ensure_ascii=False)
+    return {"ok": True, **report, "manifest_path": manifest.name}
+
+
+def _main(execute=run_http_spec) -> None:
     try:
         try:
             with os.fdopen(3, "r", encoding="utf-8") as fh:
@@ -789,11 +971,7 @@ def _main() -> None:
         except OSError:
             raw = sys.stdin.read()
         spec = json.loads(raw)
-        result = run_http_spec(spec)
+        result = execute(spec)
     except Exception as exc:
         result = _error_payload("WEB_RUNNER_ERROR", f"Runner failure: {exc}", False)
     sys.stdout.write(json.dumps(result, ensure_ascii=False, allow_nan=False))
-
-
-if __name__ == "__main__":
-    _main()

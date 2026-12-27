@@ -1,6 +1,22 @@
 """Bounded, read-only workbook inspection through the task environment."""
+import re
+
 from ..contracts import ToolContext
 from ._runtime import run_script
+
+
+def workbook_edit_paths(instruction: str) -> tuple[str, str] | None:
+    """Select single-workbook editing tasks with an explicit sheet preservation rule."""
+    lowered = instruction.casefold()
+    if (re.search(r"https?://|display\s*[:=]|(?:\.pdf|\.png|\.jpe?g|\.docx)\b", lowered)
+            or not re.search(r"không\s+thêm\s+sheet|do not add sheets", lowered)):
+        return None
+    sources = set(re.findall(r"/app/files/[^`\s]+?\.xlsx\b", instruction, re.I))
+    outputs = set(re.findall(r"/app/output/[^`\s]+?\.xlsx\b", instruction, re.I))
+    if len(sources) == len(outputs) == 1:
+        return next(iter(sources)), next(iter(outputs))
+    return None
+
 
 _INSPECT = r'''
 from datetime import date, datetime, time, timedelta

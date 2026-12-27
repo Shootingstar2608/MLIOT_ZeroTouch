@@ -6,7 +6,8 @@ import sys
 import pytest
 
 from team_agent.contracts import ExecResult, ImageInput, ImageResult
-from team_agent.desktop.actions import perform_action
+from team_agent.desktop._gui_http import ACTION_URL, SCREENSHOT_URL
+from team_agent.desktop.actions import _build_gui_http_action_command, perform_action
 
 
 class FakeToolContext:
@@ -55,7 +56,8 @@ async def test_double_click_and_scroll_gui_http():
     )
     assert res_click["ok"] is True
     assert res_click["backend"] == "gui_http"
-    assert "gui.local:8000/action" in ctx.commands[0]
+    assert "gui.local:8000/v1/action" in ctx.commands[0]
+    assert "/app/.gui_token" in ctx.commands[0]
 
     res_scroll = await perform_action(
         ctx,
@@ -64,6 +66,32 @@ async def test_double_click_and_scroll_gui_http():
     )
     assert res_scroll["ok"] is True
     assert res_scroll["details"]["delta"] == -5
+
+
+def test_v1_keyboard_and_scroll_use_the_gui_wire_format():
+    scroll = shlex.split(_build_gui_http_action_command(
+        {"type": "scroll", "x": 760, "y": 500, "delta": -200}, ACTION_URL, "GUI_HTTP_TOKEN",))[2]
+    key = shlex.split(_build_gui_http_action_command(
+        {"type": "key", "key": "Page_Down"}, ACTION_URL, "GUI_HTTP_TOKEN",))[2]
+    assert '{"type": "scroll", "x": 760, "y": 500, "dy": 10}' in scroll
+    assert '{"type": "key", "keys": ["PageDown"]}' in key
+
+
+@pytest.mark.asyncio
+async def test_gui_action_returns_screenshot_when_given_the_action_url_for_verification():
+    ctx = FakeToolContext(ExecResult(
+        exit_code=0,
+        stdout='{"mime_type":"image/png","width":1280,"height":720,"data_base64":"fake"}',
+    ))
+    result = await perform_action(
+        ctx, backend="gui_http", gui_url=ACTION_URL,
+        action={"type": "click", "x": 1, "y": 2, "verify_after": True, "wait_after_sec": 0},
+    )
+    assert result["ok"] is True
+    assert len(result["images"]) == 1
+    assert len(ctx.commands) == 2
+    assert ACTION_URL in ctx.commands[0]
+    assert SCREENSHOT_URL in ctx.commands[1]
 
 
 @pytest.mark.asyncio

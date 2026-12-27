@@ -1,11 +1,35 @@
 """Owner E: Capture X11 or gui.local runtime screen, with original dimensions."""
 from __future__ import annotations
 
+import base64
+from hashlib import sha256
 import json
 import shlex
 from typing import Any
 
 from ..contracts import ImageInput, ToolContext
+from ._gui_http import SCREENSHOT_URL, auth_setup
+
+
+def screen_fingerprint(image: ImageInput) -> bytes:
+    """Compare PNG display data while ignoring nonvisual metadata such as timestamps."""
+    raw = base64.b64decode(image.data_base64)
+    png = b"\x89PNG\r\n\x1a\n"
+    if raw.startswith(png):
+        digest = sha256()
+        offset = len(png)
+        while offset + 12 <= len(raw):
+            length = int.from_bytes(raw[offset:offset + 4], "big")
+            end = offset + length + 12
+            if end > len(raw):
+                break
+            kind = raw[offset + 4:offset + 8]
+            if kind in {b"IHDR", b"PLTE", b"tRNS", b"IDAT"}:
+                digest.update(raw[offset + 4:end - 4])
+            if kind == b"IEND":
+                return digest.digest()
+            offset = end
+    return sha256(raw).digest()
 
 
 def _build_x11_command(display: str) -> str:
@@ -42,10 +66,10 @@ def _build_gui_http_command(url: str, token_env: str) -> str:
     script = (
         "import base64, json, os, struct, urllib.request\n"
         f"url = {url!r}\n"
-        f"token = os.environ.get({token_env!r}, '')\n"
+        f"{auth_setup(url, token_env)}"
         "headers = {'Authorization': f'Bearer {token}'} if token else {}\n"
         "req = urllib.request.Request(url, headers=headers, method='GET')\n"
-        "with urllib.request.urlopen(req, timeout=15) as resp:\n"
+        "with open_gui_request(req, timeout=15) as resp:\n"
         "    raw = resp.read()\n"
         "    ctype = resp.headers.get('Content-Type', 'image/png').split(';')[0].strip()\n"
         "if ctype == 'image/png' and raw[:8] == b'\\x89PNG\\r\\n\\x1a\\n':\n"
@@ -84,7 +108,7 @@ async def capture_screen(
     backend: str,
     *,
     display: str = ":99",
-    gui_url: str = "http://gui.local:8000/screenshot",
+    gui_url: str = SCREENSHOT_URL,
     token_env: str = "GUI_HTTP_TOKEN",
     timeout_sec: float = 30.0,
 ) -> dict[str, Any]:

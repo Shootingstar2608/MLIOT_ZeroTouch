@@ -40,6 +40,11 @@ def _safe_delimiter(base: str, content: str) -> str:
 def _build_exec_command(spec: dict[str, Any]) -> str:
     """Build a POSIX sh command passing runner on stdin and UTF-8 JSON spec on fd 3."""
     script = _runner_source().rstrip("\n")
+    if spec.get("mode") == "sales_report":
+        sales_source = Path(__file__).with_name("_sales_report.py").read_text(encoding="utf-8")
+        script += "\n" + sales_source + "\n_main(lambda spec: run_sales_spec(spec, run_http_spec, validate_url))"
+    else:
+        script += "\n_main()"
     payload = json.dumps(spec, ensure_ascii=False, allow_nan=False)
     script_eof = _safe_delimiter("__WEB_RUNNER_EOF__", script)
     payload_eof = _safe_delimiter("__WEB_PAYLOAD_EOF__", payload)
@@ -212,6 +217,7 @@ async def _request_single_page(
     timeout_sec: float,
     follow_redirects: bool,
     include_raw_forms: bool,
+    save_large_html: bool = False,
 ) -> dict[str, Any]:
     _, url_err = validate_url(norm_url, allowed_hosts)
     if url_err:
@@ -230,6 +236,7 @@ async def _request_single_page(
         "max_redirects": max(0, min(int(max_redirects), 20)),
         "max_bytes": max(1024, min(int(max_bytes), 4 * 1024 * 1024)),
         "follow_redirects": bool(follow_redirects),
+        "save_large_html": save_large_html,
     }
 
     raw = await _exec_runner(ctx, spec, requested_timeout=timeout_sec)
@@ -319,6 +326,8 @@ async def _request_single_page(
     }
     if mail_thread is not None:
         result["mail_thread"] = mail_thread
+    if raw.get("saved_path"):
+        result["saved_path"] = raw["saved_path"]
     if include_raw_forms:
         result["_parsed_forms"] = parsed_forms
     return result
@@ -460,6 +469,7 @@ async def request_page(
     follow_pagination: bool = False,
     max_pages: int = 3,
     include_raw_forms: bool = False,
+    save_large_html: bool = False,
 ) -> dict[str, Any]:
     """Fetch a web page inside the task container with persistent cookies, allowlist, and optional pagination."""
     norm_url = nfc(url) if isinstance(url, str) else ""
@@ -491,6 +501,7 @@ async def request_page(
         timeout_sec=timeout_sec,
         follow_redirects=follow_redirects,
         include_raw_forms=include_raw_forms,
+        save_large_html=save_large_html and not paginating,
     )
     if not first.get("ok") or not paginating:
         return first

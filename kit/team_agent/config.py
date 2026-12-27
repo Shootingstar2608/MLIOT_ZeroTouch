@@ -23,7 +23,7 @@ class AgentSettings:
     max_steps: int = 40
     max_tokens: int = 4096
     max_tool_output_chars: int = 16000
-    max_history_chars: int = 100000
+    max_history_chars: int = 48000
 
     def __post_init__(self) -> None:
         numbers = (self.task_timeout_sec, self.finalization_reserve_sec,

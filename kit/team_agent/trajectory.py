@@ -39,11 +39,12 @@ class Trajectory:
 
     def model_response(self, *, response_id: str, model: str, message: dict,
                        usage: dict[str, int], finish_reason: str | None,
-                       purpose: str = "agent") -> None:
+                       purpose: str = "agent", request: dict[str, int] | None = None) -> None:
         for key in self._data["usage"]:
             self._data["usage"][key] += usage.get(key, 0) or 0
         self.record("model_response", response_id=response_id, model=model,
-                    message=message, usage=usage, finish_reason=finish_reason, purpose=purpose)
+                    message=message, usage=usage, finish_reason=finish_reason, purpose=purpose,
+                    request=request)
 
     def finish(self, status: str, **fields: Any) -> None:
         self._data.update(status=status, **fields)

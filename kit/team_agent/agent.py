@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import os
+import re
 
 from harbor.agents.base import AgentCapabilities, BaseAgent
 from harbor.agents.agent_auth_resolution import ModelConnectionSpec, ProviderAccess
@@ -13,10 +14,28 @@ from . import __version__
 from .budget import TaskBudget
 from .config import AgentSettings, parse_models
 from .environment_adapter import HarborToolContext
+from .files.spreadsheets import workbook_edit_paths
 from .model_client import VNPTModelClient
 from .registry import build_registry
 from .session import run_session
 from .trajectory import Trajectory
+
+
+def _supports_sales_report(instruction: str) -> bool:
+    text = instruction.casefold()
+    if ("quy ước báo cáo doanh số" not in text or "đây là việc tra cứu" not in text
+            or "/app/output/" not in text or not re.search(r"https?://\S+/admin\b", text)):
+        return False
+    questions = re.findall(r"(?m)^\s*\d+\.\s+([^\n]+)", text)
+    supported = r"bán chạy nhất|bao nhiêu đơn đã giao|tổng mua.*vượt|doanh số thuần.*tháng\s+\d{1,2}/\d{4}"
+    return bool(questions) and all(re.search(supported, question) for question in questions)
+
+
+def _uses_screen_only(instruction: str) -> bool:
+    text = instruction.casefold()
+    return all(part in text for part in ("http://gui.local:8000", "/v1/screenshot", "/v1/action")) and not any(
+        path in text for path in ("/app/files/", "/app/inputs/", "http://mail.local", "http://shop.local")
+    )
 
 
 class TeamAgent(BaseAgent):
@@ -53,9 +72,15 @@ class TeamAgent(BaseAgent):
                 models=models, budget=budget, settings=settings, trajectory=trajectory)
             ctx = HarborToolContext(environment=environment, budget=budget,
                                    model=model, scratch_dir=self.logs_dir / "scratch")
-            await run_session(instruction=instruction, model=model, ctx=ctx,
-                              registry=build_registry(ctx), trajectory=trajectory,
-                              settings=settings)
+            sales_report = _supports_sales_report(instruction)
+            screen_only = _uses_screen_only(instruction)
+            workbook_edit = workbook_edit_paths(instruction)
+            status = await run_session(instruction=instruction, model=model, ctx=ctx,
+                                       registry=build_registry(ctx, sales_report=sales_report, screen_only=screen_only,
+                                                               workbook_edit=workbook_edit is not None),
+                                       trajectory=trajectory, settings=settings,
+                                       sales_report=sales_report, screen_only=screen_only, workbook_edit=workbook_edit)
+            context.metadata = {**(context.metadata or {}), "session_status": status}
         except BaseException as exc:
             trajectory.finish("cancelled" if isinstance(exc, asyncio.CancelledError)
                               else "error", error_type=type(exc).__name__)

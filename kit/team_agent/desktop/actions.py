@@ -3,9 +3,11 @@ from __future__ import annotations
 
 import json
 import shlex
+from textwrap import indent
 from typing import Any
 
 from ..contracts import ToolContext
+from ._gui_http import ACTION_URL, SCREENSHOT_URL, auth_setup
 from .screenshots import map_coordinates, capture_screen
 
 SUPPORTED_ACTIONS = {"click", "double_click", "right_click", "drag", "type", "key", "scroll", "wait"}
@@ -138,6 +140,14 @@ def _build_x11_action_command(payload: dict[str, Any], display: str) -> str:
 
 
 def _build_gui_http_action_command(payload: dict[str, Any], action_url: str, token_env: str) -> str:
+    if action_url == ACTION_URL and payload.get("type") == "scroll":
+        payload = {"type": "scroll", "x": payload.get("x", 640), "y": payload.get("y", 360),
+                   "dy": max(-10, min(10, -payload["delta"]))}
+    elif action_url == ACTION_URL and payload.get("type") == "key":
+        aliases = {"Page_Down": "PageDown", "Page_Up": "PageUp", "Return": "Enter",
+                   "ctrl": "Ctrl", "shift": "Shift", "alt": "Alt", "esc": "Escape"}
+        keys = [aliases.get(key, key) for key in payload["key"].split("+")]
+        payload = {"type": "key", "keys": keys}
     script = (
         "import json, os, time, urllib.request\n"
         f"body = json.loads({json.dumps(payload, ensure_ascii=False)!r})\n"
@@ -147,13 +157,13 @@ def _build_gui_http_action_command(payload: dict[str, Any], action_url: str, tok
         "    print(json.dumps({'ok': True, 'action': 'wait', 'waited_sec': body['wait_sec']}))\n"
         "else:\n"
         f"    url = {action_url!r}\n"
-        f"    token = os.environ.get({token_env!r}, '')\n"
+        f"{indent(auth_setup(action_url, token_env), '    ')}"
         "    data = json.dumps(body, ensure_ascii=False).encode('utf-8')\n"
         "    headers = {'Content-Type': 'application/json; charset=utf-8'}\n"
         "    if token:\n"
         "        headers['Authorization'] = f'Bearer {token}'\n"
         "    req = urllib.request.Request(url, data=data, headers=headers, method='POST')\n"
-        "    with urllib.request.urlopen(req, timeout=15) as resp:\n"
+        "    with open_gui_request(req, timeout=15) as resp:\n"
         "        raw = resp.read().decode('utf-8', errors='replace')\n"
         "    print(raw if raw.strip() else json.dumps({'ok': True, 'action': act}))\n"
     )
@@ -166,7 +176,7 @@ async def verify_saved_state(
     expected_text: str | None = None,
     wait_sec: float = 0.5,
     display: str = ":99",
-    gui_url: str = "http://gui.local:8000/screenshot",
+    gui_url: str = SCREENSHOT_URL,
     token_env: str = "GUI_HTTP_TOKEN",
 ) -> dict[str, Any]:
     """Wait briefly, capture screen, and optionally verify saved state via vision."""
@@ -240,8 +250,8 @@ async def perform_action(
     action: dict,
     *,
     display: str = ":99",
-    action_url: str = "http://gui.local:8000/action",
-    gui_url: str = "http://gui.local:8000/screenshot",
+    action_url: str = ACTION_URL,
+    gui_url: str = SCREENSHOT_URL,
     token_env: str = "GUI_HTTP_TOKEN",
     timeout_sec: float = 20.0,
 ) -> dict:
@@ -309,6 +319,8 @@ async def perform_action(
     verification_text = ""
 
     if verify_after:
+        if backend == "gui_http" and gui_url == ACTION_URL:
+            gui_url = SCREENSHOT_URL
         verify_res = await verify_saved_state(
             ctx,
             backend=backend,

@@ -62,13 +62,23 @@ class ToolRegistry:
             return ToolResult.failure("TOOL_ERROR", str(exc)[:800])
 
 
-def build_registry(ctx: ToolContext) -> ToolRegistry:
+def build_registry(ctx: ToolContext, *, sales_report: bool = False, screen_only: bool = False,
+                   workbook_edit: bool = False) -> ToolRegistry:
     from .terminal_tools import build_tools as core
     from .documents import build_tools as documents
     from .files import build_tools as files
-    from .web import build_tools as web
+    from .web import build_sales_tool, build_tools as web
     from .desktop import build_tools as desktop
 
+    if sales_report:
+        return ToolRegistry([*(tool for tool in documents(ctx) if tool.name == "doc_read_pdf"),
+                             build_sales_tool(ctx)])
+    if screen_only:
+        return ToolRegistry([*desktop(ctx, observe_actions=True),
+                             *(tool for tool in files(ctx) if tool.name == "file_write_output")])
+    if workbook_edit:
+        return ToolRegistry([*core(ctx), *(tool for tool in files(ctx)
+                                          if tool.name != "file_run_operation")])
     return ToolRegistry([tool for provider in (core, documents, files, web, desktop)
                          for tool in provider(ctx)])
 

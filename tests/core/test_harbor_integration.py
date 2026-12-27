@@ -31,6 +31,33 @@ def test_harbor_can_instantiate_agent_and_resolve_explicit_connection(tmp_path):
     assert agent.to_agent_info().name == "vnpt-team-agent"
 
 
+def test_sales_route_requires_supported_read_only_report():
+    introduction = (
+        "Tra cứu http://shop.local:8080/admin theo Quy ước báo cáo doanh số. "
+        "Đây là việc tra cứu. Ghi /app/output/answer.json.\n"
+    )
+    assert entry._supports_sales_report(introduction + "1. Doanh số thuần tháng 09/2026 là bao nhiêu?")
+    assert not entry._supports_sales_report(introduction + "1. Tháng nào có doanh số thuần cao nhất?")
+    assert not entry._supports_sales_report("Tra thông tin từ bảng tính.")
+
+
+def test_screen_only_route_has_gui_and_report_tools_without_routing_mixed_tasks():
+    prompt = "Dùng http://gui.local:8000/v1/screenshot và /v1/action để điều khiển màn hình."
+    assert entry._uses_screen_only(prompt)
+    assert not entry._uses_screen_only(prompt + " Đọc dữ liệu /app/files/quy_che.pdf.")
+    names = {spec["function"]["name"] for spec in build_registry(object(), screen_only=True).schemas()}
+    assert names == {"desktop_capture_screen", "desktop_perform_action", "file_write_output"}
+
+
+def test_workbook_edit_route_only_exposes_relevant_tools():
+    prompt = "Edit `/app/files/data.xlsx`. Do not add sheets. Save to `/app/output/data.xlsx`."
+    assert entry.workbook_edit_paths(prompt) == ("/app/files/data.xlsx", "/app/output/data.xlsx")
+    assert entry.workbook_edit_paths(prompt + " Apply `/app/files/policy.pdf`.") is None
+    assert entry.workbook_edit_paths(prompt + " Also open `/app/files/other.xlsx`.") is None
+    names = {spec["function"]["name"] for spec in build_registry(object(), workbook_edit=True).schemas()}
+    assert names == {"core_run_shell", "file_inspect_workbook", "file_write_output"}
+
+
 async def test_real_harbor_entry_point_updates_agent_context(model_factory, environment, tmp_path, monkeypatch):
     parts = model_factory([reply(calls=[tool_call()], finish="tool_calls"), reply("done")])
     sdk = parts[0]._client
@@ -41,6 +68,7 @@ async def test_real_harbor_entry_point_updates_agent_context(model_factory, envi
     await agent.setup(environment)
     await agent.run("Do a runtime task", environment, context)
     assert context.n_input_tokens == 20 and context.n_output_tokens == 10
+    assert context.metadata["session_status"] == "completed"
     trace = json.loads((tmp_path / 'harbor/trajectory.json').read_text())
     assert trace['status'] == 'completed'
     assert 'unit-test-key' not in json.dumps(trace)

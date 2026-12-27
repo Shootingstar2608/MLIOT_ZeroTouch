@@ -34,7 +34,9 @@ def build_tools(ctx: ToolContext) -> list[ToolSpec]:
             "[Trang N | vision] so each value can be traced to its page. Pages without a "
             "usable text layer are read by vision automatically. The text layer never shows "
             "ticks, crossed-out text, stamps or handwriting: set visual=true for the pages "
-            "where those matter (costs more). next_pages lists pages with unread content or "
+            "where those matter (costs more). For a scan of at most five pages, focus can "
+            "name the exact fields to read across those pages in one vision request. "
+            "next_pages lists pages with unread content or "
             "deferred visual checks. Revisit them as needed within the remaining time. "
             "Treat uncertain_fields as unknown, never as confirmed data.",
             {"type": "object", "properties": {
@@ -42,7 +44,8 @@ def build_tools(ctx: ToolContext) -> list[ToolSpec]:
                 "pages": {"type": "array", "items": {"type": "integer", "minimum": 1},
                           "minItems": 1, "maxItems": MAX_PAGES, "uniqueItems": True,
                           "description": f"1-based pages; default is the first {MAX_PAGES}"},
-                "visual": {"type": "boolean"}},
+                            "visual": {"type": "boolean"},
+                            "focus": {"type": "string", "minLength": 1, "maxLength": 500}},
              "required": ["path"], "additionalProperties": False},
             pdf, timeout_sec=TOOL_TIMEOUT_SEC),
         ToolSpec(

@@ -4,6 +4,7 @@ from __future__ import annotations
 import inspect
 import json
 import math
+from pathlib import Path
 import re
 
 from jsonschema import Draft202012Validator, ValidationError
@@ -18,7 +19,7 @@ def test_build_tools_registers_only_completed_web_tools_in_fixed_order(make_ctx)
     ctx = make_ctx()
     specs = build_tools(ctx)
     names = [s.name for s in specs]
-    assert names == ["web_request_page", "web_submit_form", "web_read_attachment"]
+    assert names == ["web_request_page", "web_submit_form", "web_read_attachment", "web_read_batch"]
 
     core_names = {s.name for s in build_core_tools(ctx)}
     assert not (set(names) & core_names)
@@ -118,3 +119,74 @@ async def test_web_tools_return_json_serializable_tool_result_and_tool_error(mak
     assert a_err.error.code == "WEB_ALLOWLIST_BLOCKED"
     assert a_err.error.retryable is False
     json.dumps(a_err.data, allow_nan=False)
+
+
+async def test_web_batch_saves_full_bodies_and_reports_partial_failures(make_ctx, tmp_path):
+    content = "<html>" + "Dữ liệu chi tiết " * 1000 + "</html>"
+
+    def handler(req):
+        if req["target"] == "/item/a":
+            return 200, [("Content-Type", "text/html"), ("Set-Cookie", "session=next; Path=/")], content.encode()
+        assert req["headers"]["Cookie"] == "session=next"
+        return 404, [("Content-Type", "text/plain")], b"missing"
+
+    urls_file = tmp_path / "links.json"
+    urls_file.write_text(json.dumps(["/item/a", "/item/a#detail", "/item/b"]))
+    ctx = make_ctx(handler)
+    batch = next(s for s in build_tools(ctx) if s.name == "web_read_batch")
+    outcome = await batch.handler({"base_url": "http://shop/list", "urls_file": str(urls_file)})
+    assert outcome.ok
+    assert {key: value for key, value in outcome.data.items() if key != "manifest_path"} == {
+        "requested_count": 2, "saved_count": 1, "failed_count": 1,
+        "unattempted_count": 0,
+    }
+    records = json.loads(Path(outcome.data["manifest_path"]).read_text())["items"]
+    assert [r["status"] for r in records] == [200, 404]
+    assert Path(records[0]["saved_path"]).read_text() == content
+    assert records[1]["saved_path"] is None
+    assert len(ctx.commands) == 1
+    assert {r["method"] for r in ctx.transport.requests} == {"GET"}
+    assert content[:100] not in json.dumps(outcome.data, ensure_ascii=False)
+
+
+async def test_web_page_keeps_complete_large_html_from_the_same_request(make_ctx):
+    body = ("<html><body>" + "<p>Dữ liệu</p>" * 3000 + "</body></html>").encode()
+    ctx = make_ctx(lambda req: (200, [("Content-Type", "text/html; charset=utf-8")], body))
+    read = next(s for s in build_tools(ctx) if s.name == "web_request_page")
+    result = await read.handler({"url": "http://shop/list", "max_chars": 1000})
+    assert result.ok and result.data["truncated"]
+    assert Path(result.data["saved_path"]).read_bytes() == body
+    assert len(ctx.transport.requests) == 1
+
+
+async def test_web_batch_selects_rows_from_observed_listing_and_reports_next_offset(make_ctx):
+    html = ('<html><table><tr><td>Tháng 09</td><td><a href="/item/1">One</a></td></tr>'
+            '<tr><td>Tháng 08</td><td><a href="/item/2">Two</a></td></tr>'
+            '<tr><td>Tháng 09</td><td><a href="/item/3">Three</a>'
+            '<a href="http://elsewhere/item/4">External</a></td></tr></table>'
+            '<p>' + 'x' * 17_000 + '</p></html>').encode()
+    ctx = make_ctx(lambda req: (200, [("Content-Type", "text/html")],
+                               html if req["target"] == "/list" else b"<html>detail</html>"))
+    tools = {s.name: s.handler for s in build_tools(ctx)}
+    listing = await tools["web_request_page"]({"url": "http://shop/list"})
+    selection = {"saved_path": listing.data["saved_path"], "path_prefix": "/item/",
+                 "row_contains": ["THÁNG 09"], "limit": 1}
+    result = await tools["web_read_batch"]({"base_url": "http://shop/list", "listing": selection})
+    assert result.ok and result.data["matched_count"] == 2 and result.data["next_offset"] == 1
+    assert [r["target"] for r in ctx.transport.requests] == ["/list", "/item/1"]
+    result = await tools["web_read_batch"]({"base_url": "http://shop/list", "listing": {**selection, "offset": 1}})
+    assert result.data["next_offset"] is None
+    assert ctx.transport.requests[-1]["target"] == "/item/3"
+    mismatch = await tools["web_read_batch"]({"base_url": "http://shop/other", "listing": selection})
+    assert mismatch.error.code == "WEB_INVALID_LISTING"
+    assert len(ctx.transport.requests) == 3
+
+
+@pytest.mark.parametrize("bad_url", ["https://shop:80/item", "http://other/item", "http://shop:8080/item"])
+async def test_web_batch_rejects_mixed_origins_before_fetching(make_ctx, bad_url):
+    ctx = make_ctx(lambda request: pytest.fail("Mixed origins must fail before making HTTP requests"))
+    batch = next(s for s in build_tools(ctx) if s.name == "web_read_batch")
+    result = await batch.handler({"base_url": "http://shop/list", "urls": ["/good", bad_url]})
+    assert not result.ok
+    assert result.error.code == "WEB_ALLOWLIST_BLOCKED"
+    assert not ctx.transport.requests

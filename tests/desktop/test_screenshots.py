@@ -65,7 +65,6 @@ async def test_capture_screen_gui_http_success():
     res = await capture_screen(
         ctx,
         backend="gui_http",
-        gui_url="http://gui.local:8000/screenshot",
         token_env="GUI_HTTP_TOKEN",
     )
 
@@ -73,11 +72,12 @@ async def test_capture_screen_gui_http_success():
     assert res["backend"] == "gui_http"
     assert res["width"] == 1280
     assert res["height"] == 720
-    assert res["source_url"] == "http://gui.local:8000/screenshot"
+    assert res["source_url"] == "http://gui.local:8000/v1/screenshot"
     assert res["display"] is None
     assert "data_base64" not in res
     assert len(res["images"]) == 1
-    assert "gui.local:8000/screenshot" in ctx.commands[0]
+    assert "gui.local:8000/v1/screenshot" in ctx.commands[0]
+    assert "/app/.gui_token" in ctx.commands[0]
     assert "GUI_HTTP_TOKEN" in ctx.commands[0]
 
 

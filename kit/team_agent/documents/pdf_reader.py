@@ -2,11 +2,12 @@
 from __future__ import annotations
 
 from time import monotonic
+import re
 import unicodedata
 
-from ..contracts import ToolContext
+from ..contracts import ModelProtocolError, ToolContext
 from ._runtime import DocumentError, check_path, run_script
-from ._vision import MAX_TEXT_CHARS, fit, image_input, json_size, transcribe
+from ._vision import MAX_TEXT_CHARS, RULES, UNREADABLE, fit, image_input, json_size, transcribe
 from .image_reader import MAX_SIDE
 
 MAX_PAGES = 10
@@ -144,7 +145,7 @@ def _check_pages(pages: list[int] | None) -> list[int] | None:
 
 
 async def read_pdf(ctx: ToolContext, path: str, pages: list[int] | None = None, *,
-                   visual: bool = False) -> dict:
+                   visual: bool = False, focus: str | None = None) -> dict:
     """Read text with page provenance; render scan/visual pages via task tools.
 
     ``visual=True`` also looks at pages whose text layer is fine, because ticks,
@@ -157,6 +158,39 @@ async def read_pdf(ctx: ToolContext, path: str, pages: list[int] | None = None, 
     data = await run_script(ctx, _READ, {"path": path, "pages": wanted, "max_pages": MAX_PAGES},
                             timeout_sec=60)
     total = data["total_pages"]
+    if focus and ctx.remaining_seconds() >= MIN_REMAINING_SEC and 1 < len(data["pages"]) <= 5 and all(
+        _vision_reason(_tidy(item["text"]), item["images"]) for item in data["pages"]
+    ):
+        numbers = [item["page"] for item in data["pages"]]
+        images = []
+        for number in numbers:
+            rendered = await run_script(ctx, _RENDER, {"path": path, "page": number, "max_side": MAX_SIDE},
+                                        timeout_sec=30)
+            images.append(image_input(rendered))
+        try:
+            reading = await ctx.vision(images, (
+                f"Các ảnh là các trang PDF theo thứ tự {numbers}. Chỉ chép nội dung liên quan: {focus}. "
+                "Mỗi trang phải mở đầu bằng [Trang N | vision] trên một dòng. Ghi [không có trường liên quan] "
+                "nếu trang không có trường cần đọc.\n\n" + RULES
+            ))
+        except ModelProtocolError as exc:
+            raise DocumentError("VISION_INVALID", str(exc), retryable=True) from exc
+        reported = [int(match) for match in re.findall(r"(?m)^\[Trang (\d+) \| vision\]", reading.text)]
+        body, cut = fit(reading.text, MAX_TEXT_CHARS)
+        uncertain = list(reading.uncertain_fields)
+        if UNREADABLE in reading.text and not uncertain:
+            uncertain.append("Có trường không đọc được. Kiểm tra lại trang tương ứng.")
+        if reported != numbers or cut:
+            uncertain.append("Thiếu nhãn trang hoặc bản chép bị cắt. Đọc riêng các trang liên quan.")
+        unread = (numbers if uncertain else []) + (
+            [n for n in range(1, total + 1) if n not in numbers] if wanted is None else [])
+        return {
+            "source": path, "total_pages": total, "backend": data["backend"],
+            "pages": [{"page": item["page"], "methods": ["vision"] if item["page"] in reported else [],
+                       "embedded_images": item["images"], "truncated": cut} for item in data["pages"]],
+            "text": body, "visual_notes": ["Đọc các trường được yêu cầu trên ảnh các trang."],
+            "uncertain_fields": uncertain, "next_pages": unread[:MAX_PAGES], "unread_count": len(unread),
+        }
     sections: list[str] = []
     meta: list[dict] = []
     notes: list[str] = []
