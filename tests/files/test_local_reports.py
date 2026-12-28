@@ -52,6 +52,6 @@ async def test_receipt_reading_keeps_missing_total_and_requires_one_row_per_imag
             return SimpleNamespace(message={"content": json.dumps({"receipts": [row]})})
 
     image = SimpleNamespace(message_part=lambda: {"type": "image_url"})
-    assert await _read_group(Model(), [image], _RETAIL, handwritten=False) == [row]
+    assert await _read_group(Model(), [image], _RETAIL) == [row]
     with pytest.raises(ValueError, match="do not match"):
-        await _read_group(Model(), [image, image], _RETAIL, handwritten=False)
+        await _read_group(Model(), [image, image], _RETAIL)
