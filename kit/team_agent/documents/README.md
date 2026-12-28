@@ -62,6 +62,7 @@ Quy ước trong nội dung đọc từ ảnh: `[gạch: ...]`, `[dấu: ...]`, 
 | `__init__.py` | Đăng ký tool, schema, đổi lỗi thành `ToolResult.failure` |
 | `pdf_reader.py` | Đọc PDF, chọn text hay vision, giới hạn trang |
 | `image_reader.py` | Nạp ảnh, xoay EXIF, crop, thu/phóng |
+| `handwritten_receipts.py` | Đọc phiếu thu viết tay, xem [HANDWRITTEN_RECEIPTS.md](HANDWRITTEN_RECEIPTS.md) |
 | `_vision.py` | Quy tắc chép, giữ tín hiệu không chắc, cắt nội dung |
 | `_runtime.py` | Chạy script cố định trong container, mã lỗi |
 

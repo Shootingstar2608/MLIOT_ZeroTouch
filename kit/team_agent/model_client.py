@@ -94,13 +94,15 @@ class VNPTModelClient:
 
     async def complete(self, messages: list[dict], tools: list[dict] | None = None,
                        *, purpose: str = "agent", json_response: bool = False,
-                       force_tool: bool = False) -> Completion:
+                       force_tool: bool = False, temperature: float | None = None) -> Completion:
         kwargs: dict[str, Any] = {
             "model": self.models[0], "messages": messages,
             "max_tokens": self._settings.max_tokens, "stream": False}
         if tools:
             kwargs.update(tools=tools, tool_choice="required" if force_tool else "auto",
                           parallel_tool_calls=False)
+        if temperature is not None:
+            kwargs["temperature"] = temperature
         if json_response:
             kwargs["response_format"] = {"type": "json_object"}
         request_size = _request_size(messages, tools)
