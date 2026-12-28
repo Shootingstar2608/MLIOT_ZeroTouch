@@ -17,7 +17,13 @@ from ._mail import (
     extract_mail_thread_from_json,
     summarize_normalized_thread,
 )
-from ._runner import nfc, validate_url
+from ._runner import (
+    _SENSITIVE_CREDENTIAL_HEADERS,
+    _same_origin,
+    _strip_headers,
+    nfc,
+    validate_url,
+)
 
 _ALLOWED_METHODS = frozenset({"GET", "POST", "PUT", "PATCH", "DELETE", "HEAD"})
 _LINK_ENTRY_RE = re.compile(r"<([^>]+)>([^<]*)")
@@ -507,6 +513,17 @@ async def request_page(
         return first
 
     capped_max_pages = max(1, min(int(max_pages), 10))
+    initial_parsed, _ = validate_url(first["url"])
+    page_headers = dict(headers) if headers is not None else None
+    first_final_parsed, _ = validate_url(first["final_url"])
+    if (
+        page_headers
+        and initial_parsed is not None
+        and first_final_parsed is not None
+        and not _same_origin(initial_parsed, first_final_parsed)
+    ):
+        page_headers = _strip_headers(page_headers, _SENSITIVE_CREDENTIAL_HEADERS)
+
     visited_urls: set[str] = {_canonical_url(first["url"]), _canonical_url(first["final_url"])}
     seen_fingerprints: set[str] = {_content_fingerprint(first)}
     pages: list[dict[str, Any]] = [first]
@@ -520,17 +537,24 @@ async def request_page(
         if canon_next in visited_urls:
             stopped_reason = "cycle_detected"
             break
-        _, next_err = validate_url(candidate_next, allowed_hosts)
-        if next_err:
+        next_parsed, next_err = validate_url(candidate_next, allowed_hosts)
+        if next_err or next_parsed is None:
             stopped_reason = "allowlist_blocked"
             break
+
+        if (
+            page_headers
+            and initial_parsed is not None
+            and not _same_origin(initial_parsed, next_parsed)
+        ):
+            page_headers = _strip_headers(page_headers, _SENSITIVE_CREDENTIAL_HEADERS)
 
         nxt = await _request_single_page(
             ctx,
             candidate_next,
             "GET",
             form=None,
-            headers=headers,
+            headers=page_headers,
             json_body=None,
             body=None,
             content_type=None,
@@ -547,6 +571,14 @@ async def request_page(
         if not nxt.get("ok"):
             stopped_reason = str((nxt.get("error") or {}).get("code") or "fetch_error")
             break
+        nxt_final_parsed, _ = validate_url(nxt["final_url"])
+        if (
+            page_headers
+            and initial_parsed is not None
+            and nxt_final_parsed is not None
+            and not _same_origin(initial_parsed, nxt_final_parsed)
+        ):
+            page_headers = _strip_headers(page_headers, _SENSITIVE_CREDENTIAL_HEADERS)
         canon_final = _canonical_url(nxt["final_url"])
         if canon_final in visited_urls:
             stopped_reason = "unchanged_final_url"
@@ -597,15 +629,26 @@ async def request_page(
 
     merged_mail_msgs: list[dict[str, Any]] = []
     seen_msg_ids: set[str] = set()
+    seen_fallback_keys: set[tuple[str, str, str, str]] = set()
     for p in pages:
         mt = p.get("mail_thread")
         if isinstance(mt, dict):
             for msg in mt.get("messages") or []:
-                mid = str(msg.get("message_id") or "")
-                if mid and mid in seen_msg_ids:
-                    continue
+                mid = str(msg.get("message_id") or "").strip()
                 if mid:
+                    if mid in seen_msg_ids:
+                        continue
                     seen_msg_ids.add(mid)
+                else:
+                    fb_key = (
+                        nfc(str(msg.get("sender") or "").strip()).casefold(),
+                        nfc(str(msg.get("date") or "").strip()),
+                        nfc(re.sub(r"\s+", " ", str(msg.get("subject") or "")).strip()).casefold(),
+                        nfc(re.sub(r"\s+", " ", str(msg.get("body_preview") or "")).strip()),
+                    )
+                    if fb_key in seen_fallback_keys:
+                        continue
+                    seen_fallback_keys.add(fb_key)
                 merged_mail_msgs.append(msg)
 
     last = pages[-1]

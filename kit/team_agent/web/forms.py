@@ -12,9 +12,36 @@ from ._runner import nfc
 from .http_client import request_page
 
 _ERROR_ALERT_RE = re.compile(
-    r"(?:error|invalid|failed|required|forbidden|denied|lỗi|không hợp lệ|bắt buộc|thất bại)",
+    r"(?<!\w)(?:"
+    r"errors?|invalid|failed|failure|required|forbidden|denied|already\s+exists|not\s+found|exceeded|unauthorized|rejected"
+    r"|lỗi|không\s+hợp\s+lệ|bắt\s+buộc|thất\s+bại|sai\s+định\s+dạng|không\s+đúng\s+định\s+dạng"
+    r"|đã\s+tồn\s+tại|trùng\s+lặp|không\s+tìm\s+thấy|vượt\s+quá|thiếu\s+thông\s+tin"
+    r"|không\s+được\s+phép|không\s+có\s+quyền|từ\s+chối"
+    r")(?!\w)",
     re.IGNORECASE,
 )
+_BENIGN_ERROR_PREFIX_RE = re.compile(
+    r"(?:^|[ \t,;:.!?()\[\]\"'“”‘’\-—/])"
+    r"(?:(?:không|chưa)(?:[ \t]+(?:có|phát[ \t]+hiện|gặp|xảy[ \t]+ra|bị|thấy))?|0|zero|no|without)"
+    r"[ \t]+$",
+    re.IGNORECASE,
+)
+_BENIGN_ERROR_SUFFIX_RE = re.compile(r"^[ \t-]*free(?!\w)", re.IGNORECASE)
+
+
+def _alert_indicates_error(alert_text: str) -> bool:
+    """Return True if an NFC-normalized alert message signals a genuine validation/server error."""
+    text = nfc(alert_text or "")
+    for m in _ERROR_ALERT_RE.finditer(text):
+        token = m.group(0).lower()
+        if token in {"error", "errors", "lỗi"}:
+            line_start = text.rfind("\n", 0, m.start()) + 1
+            prefix = text[line_start : m.start()]
+            suffix = text[m.end() :]
+            if _BENIGN_ERROR_PREFIX_RE.search(prefix) or _BENIGN_ERROR_SUFFIX_RE.search(suffix):
+                continue
+        return True
+    return False
 
 
 def _error_dict(code: str, message: str, *, retryable: bool = False, **extra: Any) -> dict[str, Any]:
@@ -183,14 +210,22 @@ def _build_form_entries(
     form: dict[str, Any],
     overrides: dict[str, Any],
     chosen_submitter: dict[str, Any] | None,
-) -> tuple[list[tuple[str, Any]], list[str], list[str]]:
-    """Build WHATWG-compliant form entries, missing required names, and skipped disabled names."""
+) -> tuple[list[tuple[str, Any]], list[str], list[str], list[str]]:
+    """Build WHATWG-compliant form entries, missing required names, skipped disabled, and unknown fields."""
     norm_overrides = {nfc(str(k)): v for k, v in (overrides or {}).items()}
     enabled_fields = [f for f in form.get("fields", []) if not f.get("disabled") and f.get("name")]
     enabled_names = {f["name"] for f in enabled_fields}
     disabled_only_names = {
         f["name"] for f in form.get("fields", []) if f.get("disabled") and f.get("name")
     } - enabled_names
+
+    types_by_name: dict[str, set[str]] = {}
+    for fld in enabled_fields:
+        types_by_name.setdefault(fld["name"], set()).add(fld.get("type", "text"))
+    hidden_checkbox_names = {
+        name for name, ftypes in types_by_name.items()
+        if "hidden" in ftypes and "checkbox" in ftypes
+    }
 
     entries: list[tuple[str, Any]] = []
     handled_override_names: set[str] = set()
@@ -203,6 +238,13 @@ def _build_form_entries(
 
         if name in norm_overrides:
             ov = norm_overrides[name]
+            if ftype == "hidden" and name in hidden_checkbox_names:
+                handled_override_names.add(name)
+                if ov is False or ov is None:
+                    entries.append((name, nfc(str(fld.get("value", "")))))
+                elif ov is True and name not in emitted_checkbox_groups:
+                    entries.append((name, nfc(str(fld.get("value", "")))))
+                continue
             if ftype == "radio":
                 if name in emitted_radio_groups:
                     continue
@@ -262,12 +304,14 @@ def _build_form_entries(
             entries.append((name, nfc(str(fld.get("value", "")))))
 
     skipped_disabled: list[str] = []
+    unknown_fields: list[str] = []
     for name, ov in norm_overrides.items():
         if name in handled_override_names:
             continue
         if name in disabled_only_names:
             skipped_disabled.append(name)
             continue
+        unknown_fields.append(name)
         if isinstance(ov, dict) and "filename" in ov:
             entries.append((name, ov))
         elif isinstance(ov, list):
@@ -294,7 +338,7 @@ def _build_form_entries(
             if name not in non_empty_by_name and name not in missing_required:
                 missing_required.append(name)
 
-    return entries, missing_required, skipped_disabled
+    return entries, missing_required, skipped_disabled, unknown_fields
 
 
 def _classify_observed_outcome(resp: dict[str, Any]) -> str:
@@ -304,7 +348,7 @@ def _classify_observed_outcome(resp: dict[str, Any]) -> str:
     if status >= 400:
         return "http_error"
     alerts = resp.get("alerts") or []
-    if resp.get("invalid_fields") or any(_ERROR_ALERT_RE.search(a) for a in alerts):
+    if resp.get("invalid_fields") or any(_alert_indicates_error(a) for a in alerts):
         return "validation_errors_detected"
     if resp.get("redirect_chain") and 200 <= status < 300:
         return "redirected_response"
@@ -334,6 +378,26 @@ def _prepare_reply_fields(
         kind = _canonical_reply_field_kind(fld["name"])
         if kind and kind not in real_fields:
             real_fields[kind] = fld
+
+    # Map canonical caller alias keys (e.g. 'in_reply_to', 'references') onto the form's real field names.
+    for kind, fld in real_fields.items():
+        fname = fld["name"]
+        alias_keys = [
+            k for k in list(merged)
+            if _canonical_reply_field_kind(str(k)) == kind and k != fname
+        ]
+        if not alias_keys:
+            continue
+        exact_present = fname in merged and merged[fname] is not None and (
+            not isinstance(merged[fname], str) or bool(merged[fname].strip())
+        )
+        for ak in alias_keys:
+            alias_val = merged.pop(ak)
+            if not exact_present and alias_val is not None and (
+                not isinstance(alias_val, str) or bool(alias_val.strip())
+            ):
+                merged[fname] = alias_val
+                exact_present = True
 
     if explicit_in_reply_to is not None:
         raw_irt = nfc(str(explicit_in_reply_to).strip())
@@ -471,7 +535,7 @@ async def submit_form(
     if reply_err is not None:
         return reply_err
 
-    entries, missing_required, skipped_disabled = _build_form_entries(
+    entries, missing_required, skipped_disabled, unknown_fields = _build_form_entries(
         form, safe_fields, chosen_submitter
     )
     if missing_required:
@@ -543,6 +607,7 @@ async def submit_form(
         "enctype": enctype,
         "submitted_fields": submitted_field_names,
         **({"skipped_disabled_fields": skipped_disabled} if skipped_disabled else {}),
+        **({"unknown_fields": unknown_fields} if unknown_fields else {}),
         **({"preserved_reply_headers": preserved_reply_headers} if preserved_reply_headers else {}),
         "final_url": resp["final_url"],
         "status": resp["status"],

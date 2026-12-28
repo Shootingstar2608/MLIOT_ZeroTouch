@@ -3,19 +3,26 @@ from __future__ import annotations
 
 import base64
 import email.header
-import io
-import json
 import posixpath
 import re
 import struct
 from typing import Any
 import urllib.parse
-import zipfile
-import zlib
 
-from ..contracts import ImageInput, ToolContext
+from ..contracts import ImageInput, ModelProtocolError, ToolContext
 from ._html import distill_html
-from ._runner import nfc, validate_url
+from ._runner import (
+    _EXT_TO_EXPECTED_TYPE,
+    _MIME_TO_EXPECTED_TYPE,
+    _OOXML_TYPES,
+    _TEXT_TYPES,
+    _decode_text_content,
+    _is_likely_text,
+    _looks_like_html,
+    detect_magic_type,
+    nfc,
+    validate_url,
+)
 from .http_client import _error_dict, _exec_runner
 
 _IMAGE_MIME_BY_TYPE = {
@@ -25,50 +32,6 @@ _IMAGE_MIME_BY_TYPE = {
     "gif": "image/gif",
 }
 _IMAGE_INPUT_MIMES = frozenset({"image/png", "image/jpeg", "image/webp"})
-_TEXT_TYPES = frozenset({"text", "csv", "json", "xml", "html"})
-_OOXML_TYPES = frozenset({"xlsx", "docx", "pptx"})
-_EXT_TO_EXPECTED_TYPE = {
-    ".png": "png",
-    ".jpg": "jpeg",
-    ".jpeg": "jpeg",
-    ".gif": "gif",
-    ".webp": "webp",
-    ".pdf": "pdf",
-    ".xlsx": "xlsx",
-    ".docx": "docx",
-    ".pptx": "pptx",
-    ".zip": "zip",
-    ".gz": "gzip",
-    ".gzip": "gzip",
-    ".json": "json",
-    ".csv": "csv",
-    ".xml": "xml",
-    ".html": "html",
-    ".htm": "html",
-    ".txt": "text",
-}
-_MIME_TO_EXPECTED_TYPE = {
-    "image/png": "png",
-    "image/jpeg": "jpeg",
-    "image/jpg": "jpeg",
-    "image/gif": "gif",
-    "image/webp": "webp",
-    "application/pdf": "pdf",
-    "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet": "xlsx",
-    "application/vnd.openxmlformats-officedocument.wordprocessingml.document": "docx",
-    "application/vnd.openxmlformats-officedocument.presentationml.presentation": "pptx",
-    "application/zip": "zip",
-    "application/x-zip-compressed": "zip",
-    "application/gzip": "gzip",
-    "application/x-gzip": "gzip",
-    "application/json": "json",
-    "text/csv": "csv",
-    "application/xml": "xml",
-    "text/xml": "xml",
-    "text/html": "html",
-    "application/xhtml+xml": "html",
-    "text/plain": "text",
-}
 _JPEG_SOF_MARKERS = frozenset({
     0xC0, 0xC1, 0xC2, 0xC3, 0xC5, 0xC6, 0xC7, 0xC9, 0xCA, 0xCB, 0xCD, 0xCE, 0xCF,
 })
@@ -248,85 +211,6 @@ def _expected_type_from_metadata(declared_mime: str, filename: str) -> str | Non
     return _EXT_TO_EXPECTED_TYPE.get(ext)
 
 
-def _looks_like_html(head_text: str) -> bool:
-    low = head_text.lstrip("\ufeff \t\r\n").lower()
-    if low.startswith(("<!doctype html", "<html", "<head", "<body", "<title")):
-        return True
-    return "<html" in low[:512] or ("<form" in low[:512] and "</form>" in low[:2048])
-
-
-def _is_likely_text(data: bytes) -> bool:
-    sample = data[:4096]
-    if b"\x00" in sample:
-        return False
-    try:
-        sample.decode("utf-8")
-    except UnicodeDecodeError:
-        return False
-    bad_ctrl = sum(1 for b in sample if b < 0x20 and b not in (9, 10, 13))
-    return (bad_ctrl / max(1, len(sample))) < 0.02
-
-
-def detect_magic_type(data: bytes, expected_type: str | None) -> str:
-    """Detect real attachment format from magic bytes & ZIP contents (never trusting headers/extensions)."""
-    if not data:
-        return "empty"
-    if data.startswith(b"\x89PNG\r\n\x1a\n"):
-        return "png"
-    if data.startswith(b"\xff\xd8\xff"):
-        return "jpeg"
-    if data.startswith((b"GIF87a", b"GIF89a")):
-        return "gif"
-    if len(data) >= 12 and data[:4] == b"RIFF" and data[8:12] == b"WEBP":
-        return "webp"
-    if data.lstrip(b"\xef\xbb\xbf \t\r\n").startswith(b"%PDF-"):
-        return "pdf"
-    if data.startswith(b"\x1f\x8b"):
-        return "gzip"
-
-    is_zip_sig = data.startswith((b"PK\x03\x04", b"PK\x05\x06", b"PK\x07\x08"))
-    if is_zip_sig:
-        try:
-            with zipfile.ZipFile(io.BytesIO(data)) as zf:
-                names = set(zf.namelist())
-                if zf.testzip() is not None:
-                    return "corrupt_zip"
-            if "[Content_Types].xml" in names:
-                if any(n.startswith("xl/") for n in names):
-                    return "xlsx"
-                if any(n.startswith("word/") for n in names):
-                    return "docx"
-                if any(n.startswith("ppt/") for n in names):
-                    return "pptx"
-            return "zip"
-        except (zipfile.BadZipFile, EOFError, zlib.error, ValueError):
-            return "corrupt_zip"
-
-    if _is_likely_text(data):
-        head_text = data[:2048].decode("utf-8", errors="replace")
-        if _looks_like_html(head_text):
-            return "html"
-        stripped = head_text.lstrip("\ufeff \t\r\n")
-        if stripped.startswith("<?xml"):
-            return "xml"
-        if stripped.startswith(("{", "[")):
-            try:
-                json.loads(data.decode("utf-8-sig"))
-                return "json"
-            except (UnicodeDecodeError, ValueError):
-                pass
-        if expected_type == "csv":
-            return "csv"
-        lines = [ln for ln in head_text.splitlines()[:5] if ln.strip()]
-        if len(lines) >= 2 and "," in lines[0] and lines[0].count(",") == lines[1].count(","):
-            return "csv"
-        return "text"
-
-    if expected_type in (_OOXML_TYPES | {"zip"}):
-        return "corrupt_zip"
-    return "binary"
-
-
 def _is_format_mismatch(expected_type: str | None, detected_type: str) -> bool:
     if detected_type in {"empty", "corrupt_zip"}:
         return True
@@ -339,15 +223,6 @@ def _is_format_mismatch(expected_type: str | None, detected_type: str) -> bool:
     if expected_type == "zip" and detected_type in _OOXML_TYPES:
         return False
     return True
-
-
-def _decode_text_content(data: bytes) -> str:
-    for enc in ("utf-8-sig", "utf-8", "latin-1"):
-        try:
-            return nfc(data.decode(enc))
-        except UnicodeDecodeError:
-            continue
-    return nfc(data.decode("utf-8", errors="replace"))
 
 
 async def read_attachment(
@@ -367,9 +242,16 @@ async def read_attachment(
 ) -> dict[str, Any]:
     """Retrieve an allowed attachment inside the container, verify magic bytes, and preserve provenance."""
     raw_url = nfc(url) if isinstance(url, str) else ""
-    anchor = base_url or source_page_url
-    if anchor and raw_url and not re.match(r"^[a-zA-Z][a-zA-Z0-9+.-]*:", raw_url) and not raw_url.startswith("//"):
-        resolved_url = urllib.parse.urljoin(nfc(anchor), raw_url)
+    anchor_raw = base_url or source_page_url
+    anchor = nfc(anchor_raw).strip() if isinstance(anchor_raw, str) else ""
+    stripped_url = raw_url.strip()
+    if (
+        anchor
+        and stripped_url
+        and not re.match(r"^[a-zA-Z][a-zA-Z0-9+.-]*:", stripped_url)
+        and not stripped_url.startswith("//")
+    ):
+        resolved_url = urllib.parse.urljoin(anchor, stripped_url)
     else:
         resolved_url = raw_url
 
@@ -388,9 +270,11 @@ async def read_attachment(
         "allowed_hosts": list(allowed_hosts) if allowed_hosts is not None else None,
         "max_redirects": 10,
         "max_bytes": capped_max_bytes,
+        "max_chars": max_chars,
         "follow_redirects": True,
         "save_to_tmp": bool(save_to_tmp),
         "save_ext_hint": ext_hint,
+        "omit_binary_body": True,
     }
 
     raw = await _exec_runner(ctx, spec, requested_timeout=timeout_sec)
@@ -405,11 +289,21 @@ async def read_attachment(
     sha256_hex = str(raw.get("sha256", ""))
     saved_path = raw.get("saved_path")
     auth_suspected = bool(raw.get("auth_required_suspected", False))
-    body_bytes = base64.b64decode(raw.get("body_b64") or "")
+    raw_b64 = raw.get("body_b64")
+    body_bytes = base64.b64decode(raw_b64) if raw_b64 else b""
+    runner_body_text = raw.get("body_text")
+    runner_body_text_truncated = bool(raw.get("body_text_truncated", False))
 
     filename = decode_attachment_filename(content_disposition, final_url)
     expected_type = _expected_type_from_metadata(declared_mime, filename)
-    detected_type = detect_magic_type(body_bytes, expected_type)
+    if raw.get("detected_type"):
+        detected_type = str(raw["detected_type"])
+        if detected_type == "text" and expected_type == "csv":
+            detected_type = "csv"
+        elif detected_type == "binary" and expected_type in (_OOXML_TYPES | {"zip"}):
+            detected_type = "corrupt_zip"
+    else:
+        detected_type = detect_magic_type(body_bytes, expected_type)
     format_mismatch = _is_format_mismatch(expected_type, detected_type)
 
     provenance: dict[str, Any] = {
@@ -454,7 +348,12 @@ async def read_attachment(
         )
 
     if format_mismatch and detected_type == "html" and expected_type and expected_type != "html":
-        html_info = distill_html(_decode_text_content(body_bytes), final_url, max_chars=400)
+        html_source = (
+            str(runner_body_text)
+            if runner_body_text is not None
+            else _decode_text_content(body_bytes)
+        )
+        html_info = distill_html(html_source, final_url, max_chars=400)
         if html_info["has_password_input"]:
             provenance["auth_required_suspected"] = True
         return _error_dict(
@@ -491,20 +390,36 @@ async def read_attachment(
             )
             result["_images"] = [img]
             if vision_prompt:
-                vision_res = await ctx.vision([img], nfc(vision_prompt))
+                try:
+                    vision_res = await ctx.vision([img], nfc(vision_prompt))
+                except ModelProtocolError as exc:
+                    return _error_dict(
+                        "WEB_VISION_ERROR",
+                        f"Vision model returned an unusable response: {exc}",
+                        retryable=True,
+                        width=width,
+                        height=height,
+                        **provenance,
+                    )
                 result["vision_text"] = nfc(vision_res.text)
                 result["uncertain_fields"] = list(vision_res.uncertain_fields)
         return result
 
     if detected_type in _TEXT_TYPES:
-        decoded_text = _decode_text_content(body_bytes)
+        decoded_text = (
+            str(runner_body_text)
+            if runner_body_text is not None
+            else _decode_text_content(body_bytes)
+        )
         if detected_type == "html":
             distilled = distill_html(decoded_text, final_url, max_chars=max_chars)
             result["title"] = distilled["title"]
             result["text_preview"] = distilled["text_preview"]
-            result["truncated"] = distilled["text_truncated"]
+            result["truncated"] = runner_body_text_truncated or distilled["text_truncated"]
+            if distilled["has_password_input"]:
+                result["auth_required_suspected"] = True
         else:
-            result["truncated"] = len(decoded_text) > max_chars
+            result["truncated"] = runner_body_text_truncated or len(decoded_text) > max_chars
             result["text_preview"] = decoded_text[:max_chars]
         return result
 

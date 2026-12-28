@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from ..contracts import ImageInput, ToolContext, ToolResult, ToolSpec
+from ..contracts import ImageInput, ToolContext, ToolError, ToolResult, ToolSpec
 from ._runner import MAX_BATCH_URLS
 from .attachments import read_attachment
 from .forms import submit_form
@@ -16,7 +16,12 @@ def _to_tool_result(payload: dict[str, Any]) -> ToolResult:
         code = str(err.get("code") or "WEB_ERROR")
         message = str(err.get("message") or "Web request failed; inspect URL and session state.")
         retryable = bool(err.get("retryable", False))
-        return ToolResult.failure(code, message, retryable=retryable)
+        extra = {
+            k: v
+            for k, v in payload.items()
+            if k not in {"ok", "error"} and not k.startswith("_")
+        }
+        return ToolResult(False, data=extra, error=ToolError(code, message, retryable=retryable))
     raw_images = payload.get("_images") or []
     images = [im for im in raw_images if isinstance(im, ImageInput)]
     clean = {k: v for k, v in payload.items() if k != "ok" and not k.startswith("_")}
