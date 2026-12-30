@@ -1,15 +1,17 @@
 import asyncio
 import json
+from types import SimpleNamespace
 
 import httpx
 from openai import InternalServerError, RateLimitError
 import pytest
 
 from team_agent.config import AgentSettings
-from team_agent.contracts import ImageInput, ModelProtocolError, ToolResult, ToolSpec
+from team_agent.contracts import ImageInput, ModelProtocolError, ToolError, ToolResult, ToolSpec
 from team_agent.environment_adapter import HarborToolContext
 from team_agent.registry import ToolRegistry, build_registry
-from team_agent.session import _result_payload, compact_history, run_session
+from team_agent.session import (_desktop_result_payload, _merge_visual_notes, _result_payload,
+                                _x11_recovery_schemas, compact_history, run_session)
 
 from conftest import reply, tool_call, FakeEnvironment
 
@@ -177,6 +179,169 @@ async def test_last_turn_reminder_preserves_task_and_tool_result(model_factory, 
     assert "1 lượt" in messages[-1]["content"]
 
 
+async def test_x11_pdf_evidence_is_carried_in_bounded_visual_notes():
+    class LocalModel:
+        def __init__(self):
+            self.requests = []
+
+        async def complete(self, messages, tools, force_tool=False):
+            self.requests.append(messages)
+            if len(self.requests) == 1:
+                message = {"role": "assistant", "tool_calls": [tool_call("doc_read_pdf", "{}") ]}
+                return SimpleNamespace(message=message, finish_reason="tool_calls")
+            return SimpleNamespace(message={"role": "assistant", "content": "done"}, finish_reason="stop")
+
+    class LocalContext:
+        def remaining_seconds(self):
+            return 100
+
+    class LocalTrajectory:
+        def record(self, *args, **kwargs):
+            pass
+
+        def finish(self, *args, **kwargs):
+            pass
+
+    model = LocalModel()
+
+    async def read_pdf(args):
+        return ToolResult(True, {"text": "Verified PDF policy " + "p" * 7000, "unread_count": 0})
+
+    registry = ToolRegistry([ToolSpec("doc_read_pdf", "Read PDF", {"type": "object"}, read_pdf)])
+    status = await run_session(instruction="X11 policy task", model=model, ctx=LocalContext(), registry=registry,
+                               trajectory=LocalTrajectory(), settings=AgentSettings(), x11_gui=True)
+    notes = model.requests[1][-1]["content"]
+    assert status == "completed" and "Verified PDF policy" in notes
+    assert len(notes) < 7000
+
+
+async def test_x11_preblocked_action_reuses_last_verified_screenshot():
+    image = ImageInput("image/png", "ZmFrZQ==", 1280, 800)
+
+    class LocalModel:
+        def __init__(self):
+            self.requests = []
+
+        async def complete(self, messages, tools, force_tool=False):
+            self.requests.append(messages)
+            if len(self.requests) == 1:
+                return SimpleNamespace(message={"role": "assistant", "tool_calls": [
+                    tool_call("desktop_capture_screen", '{"backend":"x11"}')
+                ]}, finish_reason="tool_calls")
+            if len(self.requests) == 2:
+                return SimpleNamespace(message={"role": "assistant", "tool_calls": [
+                    tool_call("desktop_perform_action", '{"backend":"x11","action":{"type":"click","x":100,"y":100}}',
+                              call_id="call-2")
+                ]}, finish_reason="tool_calls")
+            return SimpleNamespace(message={"role": "assistant", "content": "done"}, finish_reason="stop")
+
+    class LocalContext:
+        def remaining_seconds(self):
+            return 100
+
+    class LocalTrajectory:
+        def record(self, *args, **kwargs):
+            pass
+
+        def finish(self, *args, **kwargs):
+            pass
+
+    model = LocalModel()
+    async def capture(args):
+        return ToolResult(True, {"width": 1280, "height": 800}, images=[image])
+
+    async def blocked(args):
+        return ToolResult(False, {"action_applied": False},
+                          error=__import__("team_agent.contracts", fromlist=["ToolError"]).ToolError(
+                              "GUI_REPEATED_CLICK", "No click sent"))
+
+    registry = ToolRegistry([ToolSpec("desktop_capture_screen", "capture", {"type": "object"}, capture),
+                             ToolSpec("desktop_perform_action", "action", {"type": "object"}, blocked)])
+    status = await run_session(instruction="X11 task", model=model, ctx=LocalContext(), registry=registry,
+                               trajectory=LocalTrajectory(), settings=AgentSettings(max_history_chars=1200),
+                               x11_gui=True)
+    observation = [m for m in model.requests[2] if isinstance(m.get("content"), list)
+                   and m["content"][0].get("text") == "Latest desktop observation:"]
+    assert status == "incomplete" and len(observation) == 1
+    assert observation[0]["content"][1]["image_url"]["url"].endswith("ZmFrZQ==")
+
+
+async def test_x11_recovery_filters_schema_and_rejects_repeated_pointer_response():
+    image = ImageInput("image/png", "ZmFrZQ==", 1280, 800)
+
+    class LocalModel:
+        def __init__(self):
+            self.requests = []
+            self.schemas = []
+
+        async def complete(self, messages, tools, force_tool=False):
+            self.requests.append(messages)
+            self.schemas.append(tools)
+            step = len(self.requests)
+            if step in {1, 2}:
+                call = tool_call("desktop_perform_action", '{"backend":"x11","action":{"type":"click","x":500,"y":500}}',
+                                 call_id=f"call-{step}")
+                return SimpleNamespace(message={"role": "assistant", "tool_calls": [call]}, finish_reason="tool_calls")
+            if step == 3:
+                call = tool_call("desktop_perform_action", '{"backend":"x11","action":{"type":"key","key":"Tab"}}',
+                                 call_id="call-3")
+                return SimpleNamespace(message={"role": "assistant", "tool_calls": [call]}, finish_reason="tool_calls")
+            return SimpleNamespace(message={"role": "assistant", "content": "done"}, finish_reason="stop")
+
+    class LocalContext:
+        def remaining_seconds(self):
+            return 100
+
+    class LocalTrajectory:
+        def record(self, *args, **kwargs):
+            pass
+
+        def finish(self, *args, **kwargs):
+            pass
+
+    model = LocalModel()
+    action_types = []
+
+    async def perform(args):
+        action = args["action"]
+        action_types.append(action["type"])
+        if action["type"] == "click":
+            code = "GUI_REPEATED_TRANSITION" if action_types.count("click") == 1 else "GUI_NAVIGATION_RECOVERY_REQUIRED"
+            return ToolResult(False, {"action_applied": False}, ToolError(code, "blocked"))
+        return ToolResult(True, {"action_applied": True, "screen_changed": True}, images=[image])
+
+    registry = ToolRegistry([ToolSpec("desktop_perform_action", "action", {"type": "object"}, perform)])
+    status = await run_session(instruction="X11 task", model=model, ctx=LocalContext(), registry=registry,
+                               trajectory=LocalTrajectory(), settings=AgentSettings(), x11_gui=True)
+    second_desktop = next(s["function"]["parameters"]["properties"]["action"]
+                          for s in model.schemas[1] if s["function"]["name"] == "desktop_perform_action")
+    assert status == "completed" and "desktop_action_sequence" not in {
+        s["function"]["name"] for s in model.schemas[1]}
+    assert second_desktop["properties"]["type"]["enum"] == ["key", "scroll"]
+    assert action_types == ["click", "click", "key"]
+
+
+def test_x11_desktop_model_payload_is_compact_and_keeps_bounds_and_save_evidence():
+    result = ToolResult(True, {"action": "click", "action_applied": True, "screen_changed": False,
+                               "screen_width": 1280, "screen_height": 800, "save_confirmed": True,
+                               "verification_text": "Saved", "details": {"x": 1, "y": 2, "padding": "x" * 5000}})
+    payload = json.loads(_desktop_result_payload(result, "desktop_perform_action"))
+    assert payload["data"]["screen_width"] == 1280 and payload["data"]["save_confirmed"] is True
+    assert "details" not in payload["data"] and len(json.dumps(payload)) < 1000
+
+
+def test_structured_x11_progress_keeps_multiple_page_facts_and_legacy_strings():
+    notes = {}
+    _merge_visual_notes(notes, {"progress": json.dumps({"source": "invoice", "page": 1, "item_id": "A"})})
+    _merge_visual_notes(notes, {"progress": json.dumps({"source": "receipt", "page": 2, "accepted_quantity": 3})})
+    facts = json.loads(notes["progress"])["records"]
+    assert facts["invoice:1"]["item_id"] == "A"
+    assert facts["receipt:2"]["accepted_quantity"] == 3
+    legacy = {}
+    _merge_visual_notes(legacy, {"progress": "read one page"})
+    assert legacy["progress"] == "read one page"
+
+
 async def test_screen_notes_persist_when_old_tool_turn_is_compacted(model_factory, environment, tmp_path):
     action = "desktop_perform_action"
     parts = model_factory([
@@ -306,6 +471,215 @@ def test_compaction_keeps_latest_observations_even_if_the_turn_exceeds_the_budge
     turn = [{"role": "assistant", "tool_calls": [tool_call()]},
             {"role": "tool", "tool_call_id": "call-1", "content": "x" * 2000}]
     assert compact_history(original + turn + turn, 700) == original + turn
+
+
+def test_compaction_keeps_only_latest_desktop_image_and_preserves_document_evidence():
+    base = [{"role": "system", "content": "s"}, {"role": "user", "content": "task"}]
+    old = [{"role": "assistant", "tool_calls": [tool_call(call_id="old")]},
+           {"role": "tool", "tool_call_id": "old", "content": "ok"},
+           {"role": "user", "content": [{"type": "text", "text": "Latest desktop observation:"},
+                                           {"type": "image_url", "image_url": {"url": "old"}}]},
+           {"role": "user", "content": [{"type": "text", "text": "Runtime images from the preceding tools:"},
+                                           {"type": "image_url", "image_url": {"url": "policy"}}]}]
+    new = [{"role": "assistant", "tool_calls": [tool_call(call_id="new")]},
+           {"role": "tool", "tool_call_id": "new", "content": "ok"},
+           {"role": "user", "content": [{"type": "text", "text": "Latest desktop observation:"},
+                                           {"type": "image_url", "image_url": {"url": "new"}}]}]
+    compacted = compact_history(base + old + new, 50000)
+    assert sum(m.get("content", [{}])[0].get("text") == "Latest desktop observation:"
+               for m in compacted if isinstance(m.get("content"), list)) == 1
+    assert any("policy" in str(m.get("content")) for m in compacted)
+    assert [(m.get("role"), m.get("tool_call_id")) for m in compacted if m.get("role") == "tool"] == [
+        ("tool", "old"), ("tool", "new")]
+
+
+async def test_x11_recovery_allows_zoom_region_and_clears_lock_while_keeping_base_screen():
+    base_img = ImageInput("image/png", "base-bytes", 1280, 800)
+    zoom_img = ImageInput("image/png", "zoom-bytes", 400, 300)
+
+    class LocalModel:
+        def __init__(self):
+            self.requests = []
+            self.schemas = []
+
+        async def complete(self, messages, tools, force_tool=False):
+            self.requests.append(messages)
+            self.schemas.append(tools)
+            step = len(self.requests)
+            if step == 1:
+                call = tool_call("desktop_capture_screen", '{"backend":"x11"}', call_id="c1")
+            elif step == 2:
+                call = tool_call("desktop_perform_action", '{"backend":"x11","action":{"type":"click","x":100,"y":100}}', call_id="c2")
+            elif step == 3:
+                call = tool_call("desktop_zoom_region", '{"backend":"x11","x1":50,"y1":50,"x2":250,"y2":200}', call_id="c3")
+            elif step == 4:
+                call = tool_call("desktop_perform_action", '{"backend":"x11","action":{"type":"click","x":120,"y":110}}', call_id="c4")
+            else:
+                return SimpleNamespace(message={"role": "assistant", "content": "done"}, finish_reason="stop")
+            return SimpleNamespace(message={"role": "assistant", "tool_calls": [call]}, finish_reason="tool_calls")
+
+    class LocalContext:
+        def remaining_seconds(self):
+            return 100
+
+    class LocalTrajectory:
+        def record(self, *args, **kwargs):
+            pass
+
+        def finish(self, *args, **kwargs):
+            pass
+
+    model = LocalModel()
+    clicks = 0
+
+    async def capture(args):
+        return ToolResult(True, {"width": 1280, "height": 800}, images=[base_img])
+
+    async def perform(args):
+        nonlocal clicks
+        clicks += 1
+        if clicks == 1:
+            return ToolResult(False, {"action_applied": False}, ToolError("GUI_REPEATED_CLICK", "blocked"))
+        return ToolResult(True, {"action_applied": True, "screen_changed": True}, images=[base_img])
+
+    async def zoom(args):
+        return ToolResult(True, {"crop": [50, 50, 250, 200], "scale": 2, "grid_step": 25,
+                                 "screen_width": 1280, "screen_height": 800, "recovery_cleared": True},
+                          images=[zoom_img])
+
+    registry = ToolRegistry([
+        ToolSpec("desktop_capture_screen", "cap", {"type": "object"}, capture),
+        ToolSpec("desktop_perform_action", "act", {"type": "object"}, perform),
+        ToolSpec("desktop_zoom_region", "zoom", {"type": "object"}, zoom),
+    ])
+    status = await run_session(instruction="X11 task", model=model, ctx=LocalContext(), registry=registry,
+                               trajectory=LocalTrajectory(), settings=AgentSettings(), x11_gui=True)
+    assert status == "completed"
+    # During recovery (step 3), zoom MUST still be exposed
+    assert "desktop_zoom_region" in {s["function"]["name"] for s in model.schemas[2]}
+    # After zoom (step 4), both base screen and zoomed region are visible, and pointer click is allowed again!
+    labels = [m["content"][0]["text"] for m in model.requests[3]
+              if isinstance(m.get("content"), list) and m["content"]]
+    assert "Latest desktop observation:" in labels and "Latest zoomed region:" in labels
+    assert clicks == 2
+    step4_schema = next(s["function"]["parameters"] for s in model.schemas[3]
+                        if s["function"]["name"] == "desktop_perform_action")
+    assert "action" not in step4_schema.get("properties", {})
+
+
+async def test_invalid_arguments_on_desktop_sequence_preserves_latest_observation():
+    base_img = ImageInput("image/png", "keep-me", 1280, 800)
+
+    class LocalModel:
+        def __init__(self):
+            self.requests = []
+
+        async def complete(self, messages, tools, force_tool=False):
+            self.requests.append(messages)
+            step = len(self.requests)
+            if step == 1:
+                call = tool_call("desktop_capture_screen", '{"backend":"x11"}', call_id="c1")
+            elif step == 2:
+                # Missing required 'actions' -> INVALID_ARGUMENTS from ToolRegistry
+                call = tool_call("desktop_action_sequence", '{}', call_id="c2")
+            else:
+                return SimpleNamespace(message={"role": "assistant", "content": "done"}, finish_reason="stop")
+            return SimpleNamespace(message={"role": "assistant", "tool_calls": [call]}, finish_reason="tool_calls")
+
+    class LocalContext:
+        def remaining_seconds(self):
+            return 100
+
+    class LocalTrajectory:
+        def record(self, *args, **kwargs):
+            pass
+
+        def finish(self, *args, **kwargs):
+            pass
+
+    async def capture(args):
+        return ToolResult(True, {"width": 1280, "height": 800}, images=[base_img])
+
+    async def seq(args):
+        return ToolResult(True, {"steps_completed": 1}, images=[base_img])
+
+    registry = ToolRegistry([
+        ToolSpec("desktop_capture_screen", "cap", {"type": "object"}, capture),
+        ToolSpec("desktop_action_sequence", "seq", {
+            "type": "object",
+            "properties": {"actions": {"type": "array"}},
+            "required": ["actions"],
+        }, seq),
+    ])
+    model = LocalModel()
+    status = await run_session(instruction="X11 task", model=model, ctx=LocalContext(), registry=registry,
+                               trajectory=LocalTrajectory(), settings=AgentSettings(), x11_gui=True)
+    assert status == "completed"
+    obs = [m for m in model.requests[2] if isinstance(m.get("content"), list)
+           and m["content"][0].get("text") == "Latest desktop observation:"]
+    assert len(obs) == 1 and obs[0]["content"][1]["image_url"]["url"].endswith("keep-me")
+
+
+async def test_screen_only_repeated_click_restricts_to_keyboard_and_zoom_then_clears():
+    base_img = ImageInput("image/png", "gui-bytes", 1280, 720)
+
+    class LocalModel:
+        def __init__(self):
+            self.requests = []
+            self.schemas = []
+
+        async def complete(self, messages, tools, force_tool=False):
+            self.requests.append(messages)
+            self.schemas.append(tools)
+            step = len(self.requests)
+            if step == 1:
+                call = tool_call("desktop_perform_action", '{"backend":"gui_http","action":{"type":"click","x":50,"y":920}}', call_id="g1")
+            elif step == 2:
+                call = tool_call("desktop_perform_action", '{"backend":"gui_http","action":{"type":"key","key":"Down"}}', call_id="g2")
+            else:
+                return SimpleNamespace(message={"role": "assistant", "content": "done"}, finish_reason="stop")
+            return SimpleNamespace(message={"role": "assistant", "tool_calls": [call]}, finish_reason="tool_calls")
+
+    class LocalContext:
+        def remaining_seconds(self):
+            return 100
+
+    class LocalTrajectory:
+        def record(self, *args, **kwargs):
+            pass
+
+        def finish(self, *args, **kwargs):
+            pass
+
+    async def perform(args):
+        if args["action"]["type"] == "click":
+            return ToolResult(False, {"action_applied": False}, ToolError("GUI_REPEATED_CLICK", "blocked"))
+        return ToolResult(True, {"action_applied": True, "screen_changed": True}, images=[base_img])
+
+    async def zoom(args):
+        return ToolResult(True, {"crop": [0, 800, 200, 1000]}, images=[base_img])
+
+    registry = ToolRegistry([
+        ToolSpec("desktop_perform_action", "act", {"type": "object"}, perform),
+        ToolSpec("desktop_zoom_region", "zoom", {"type": "object"}, zoom),
+    ])
+    model = LocalModel()
+    status = await run_session(instruction="http://gui.local:8000", model=model, ctx=LocalContext(),
+                               registry=registry, trajectory=LocalTrajectory(),
+                               settings=AgentSettings(), screen_only=True)
+    assert status == "completed"
+    # Step 2 (recovery): only key/scroll allowed, including Down/Return, and zoom stays exposed
+    step2_names = {s["function"]["name"] for s in model.schemas[1]}
+    assert "desktop_zoom_region" in step2_names
+    step2_act = next(s["function"]["parameters"]["properties"]["action"]
+                     for s in model.schemas[1] if s["function"]["name"] == "desktop_perform_action")
+    assert step2_act["properties"]["type"]["enum"] == ["key", "scroll"]
+    assert "Down" in step2_act["properties"]["key"]["enum"]
+    assert "Return" in step2_act["properties"]["key"]["enum"]
+    # Step 3 (after key changed screen): recovery lock is cleared
+    step3_act = next(s["function"]["parameters"] for s in model.schemas[2]
+                     if s["function"]["name"] == "desktop_perform_action")
+    assert "action" not in step3_act.get("properties", {})
 
 
 @pytest.mark.parametrize("table_size", [30, 10000])

@@ -9,7 +9,6 @@ from typing import Any
 
 from .config import AgentSettings
 from .contracts import BudgetExceeded, ModelProtocolError, ToolContext, ToolResult
-from .desktop.expense_navigation import expense_department, run_expense_review
 from .documents._runtime import DocumentError
 from .files.backup_restore import run_backup_restore, supports_backup_restore
 from .files.document_cleanup import run_document_cleanup, supports_document_cleanup
@@ -169,6 +168,102 @@ def _result_payload(result: ToolResult, limit: int, tool_name: str = "") -> str:
     return _fit_preview(summary, "preview", text, limit)
 
 
+def _merge_visual_notes(notes: dict[str, str], incoming: dict[str, Any]) -> None:
+    policy = incoming.get("policy")
+    if isinstance(policy, str) and policy:
+        notes["policy"] = policy[:4000]
+    progress = incoming.get("progress")
+    if not isinstance(progress, str) or not progress:
+        return
+    try:
+        update = json.loads(progress)
+    except (TypeError, ValueError):
+        if not notes.get("progress", "").startswith('{'):
+            notes["progress"] = progress[:1400]
+        return
+    if not isinstance(update, dict):
+        notes["progress"] = progress[:1400]
+        return
+    try:
+        current = json.loads(notes.get("progress", "{}"))
+    except (TypeError, ValueError):
+        current = {}
+    if not isinstance(current, dict):
+        current = {}
+    def note_key(value: dict[str, Any]) -> str:
+        key = next((str(value[name]) for name in ("receipt_id", "invoice_id", "id")
+                    if value.get(name) is not None), "latest")
+        if key == "latest" and value.get("page") is not None:
+            key = f"{value.get('source', value.get('document', 'page'))}:{value['page']}"
+        if key == "latest" and value.get("stage") is not None:
+            key = str(value["stage"])
+        return key
+
+    records = current.get("records") if isinstance(current.get("records"), dict) else {}
+    if not records and current:
+        records[note_key(current)] = current
+    key = note_key(update)
+    records[key] = {**records.get(key, {}), **update}
+    while records and len(_json({"records": records})) > 5600:
+        del records[next(iter(records))]
+    notes["progress"] = _json({"records": records})
+
+
+def _desktop_result_payload(result: ToolResult, tool_name: str) -> str:
+    fields = {
+        "desktop_capture_screen": ("backend", "width", "height", "coord_space"),
+        "desktop_perform_action": ("backend", "action", "action_applied", "screen_changed", "coords_mapped",
+                                   "last_click", "save_confirmed", "verification_text", "state_note", "navigation_hint",
+                                   "screen_width", "screen_height", "valid_bounds",
+                                   "navigation_recovery_required", "recovery_attempts", "recovery_exhausted"),
+        "desktop_action_sequence": ("steps_completed", "action_applied", "screen_changed", "save_confirmed",
+                                    "verification_text", "state_note", "screen_width", "screen_height",
+                                    "valid_bounds", "navigation_recovery_required", "recovery_attempts",
+                                    "recovery_exhausted"),
+        "desktop_zoom_region": ("coord_space", "crop", "scale", "grid_step", "screen_width", "screen_height", "recovery_cleared"),
+    }.get(tool_name, ())
+    data = {key: result.data[key] for key in fields if key in result.data}
+    for key in ("verification_text", "state_note", "navigation_hint"):
+        if isinstance(data.get(key), str):
+            data[key] = data[key][:400]
+    payload = {"ok": result.ok, "data": data,
+               "error": asdict(result.error) if result.error else None}
+    return _json(payload)
+
+
+def _x11_recovery_schemas(schemas: list[dict]) -> list[dict]:
+    """Keep recovery to screen reads, zoom, navigation/select keys and scrolls."""
+    allowed_keys = [
+        "Tab", "Shift+Tab", "Next", "Prior", "Home", "End",
+        "Left", "Right", "Up", "Down", "Return", "Enter", "Escape", "space",
+    ]
+    filtered = []
+    for schema in schemas:
+        name = schema["function"]["name"]
+        if name == "desktop_action_sequence":
+            continue
+        if name == "desktop_perform_action":
+            function = dict(schema["function"])
+            parameters = dict(function["parameters"])
+            properties = dict(parameters.get("properties", {}))
+            action = dict(properties.get("action", {"type": "object", "properties": {},
+                                                      "required": ["type"], "additionalProperties": False}))
+            action["properties"] = {
+                "type": {"type": "string", "enum": ["key", "scroll"]},
+                "key": {"type": "string", "enum": allowed_keys},
+                "delta": {"type": "integer", "minimum": -10, "maximum": 10},
+                "x": {"type": "integer", "minimum": 0, "maximum": 8191},
+                "y": {"type": "integer", "minimum": 0, "maximum": 8191},
+            }
+            action["required"] = ["type"]
+            properties["action"] = action
+            parameters["properties"] = properties
+            function["parameters"] = parameters
+            schema = {**schema, "function": function}
+        filtered.append(schema)
+    return filtered
+
+
 def _history_size(value: Any) -> int:
     # Base64 bytes are not text tokens. Use a conservative image allowance;
     # image resizing/cropping remains the document/desktop provider's job.
@@ -181,8 +276,19 @@ def _history_size(value: Any) -> int:
     return len(str(value))
 
 
+def _is_desktop_label(message: dict[str, Any], label: str) -> bool:
+    return (message.get("role") == "user" and isinstance(message.get("content"), list)
+            and bool(message["content"]) and message["content"][0].get("text") == label)
+
+
 def compact_history(messages: list[dict], max_chars: int) -> list[dict]:
     """Keep system, original task and complete recent turns, never orphan tools."""
+    for label in ("Latest desktop observation:", "Latest zoomed region:"):
+        matches = [i for i, message in enumerate(messages) if _is_desktop_label(message, label)]
+        if len(matches) > 1:
+            newest = matches[-1]
+            messages = [message for i, message in enumerate(messages)
+                        if i not in matches or i == newest]
     if _history_size(messages) <= max_chars:
         return messages
     groups: list[list[dict]] = []
@@ -223,6 +329,7 @@ async def _check_workbook_output(registry: ToolRegistry, ctx: ToolContext, traje
 async def run_session(*, instruction: str, model: VNPTModelClient,
                       ctx: ToolContext, registry: ToolRegistry, trajectory: Trajectory,
                       settings: AgentSettings, sales_report: bool = False, screen_only: bool = False,
+                      x11_gui: bool = False,
                       workbook_edit: tuple[str, str] | None = None) -> str:
     system_prompt = SYSTEM_PROMPT
     config_change = _is_config_change(instruction)
@@ -238,17 +345,49 @@ async def run_session(*, instruction: str, model: VNPTModelClient,
         )
     elif screen_only:
         system_prompt = (
-            "Thực hiện đề qua màn hình. Dùng desktop_capture_screen với backend gui_http để quan sát. "
-            "desktop_perform_action mặc định trả kèm ảnh sau thao tác. Dùng ảnh đó để quyết định bước kế tiếp. "
-            "Dùng endpoint mặc định nếu đề chỉ định dịch vụ GUI của kit. Mở liên kết tài liệu từ giao diện "
-            "và đọc trong trình xem bằng ảnh màn hình, cuộn hoặc phóng to khi cần. PDF có thể mở ở tab mới. "
-            "Khi thấy hai tab, bấm tab danh sách cũ ở thanh tab Chromium để quay lại. "
-            "Lưu quy chế đã đọc vào visual_notes.policy khi quay về danh sách. "
-            "Khi click không đổi ảnh, quan sát lại, cuộn hoặc chọn điều khiển khác nhìn thấy rõ. "
-            "Dùng visual_notes.progress cho danh sách mục cần làm và kết quả đã xác minh. "
-            "Nếu cần báo cáo, dùng file_write_output ghi "
-            "và cập nhật theo cấu trúc đề sau mỗi mục đã xác minh. Chỉ quyết định khi có đủ bằng chứng. "
-            "Áp dụng đúng phạm vi đề và dùng ảnh xác nhận kết quả trước khi ghi nhận tác vụ đã xong."
+            "Thực hiện đề qua màn hình với backend gui_http. Dùng desktop_capture_screen để quan sát; "
+            "desktop_perform_action mặc định trả kèm ảnh sau thao tác. Mọi tọa độ x, y (và x1, y1, x2, y2 "
+            "của desktop_zoom_region) dùng hệ chuẩn hóa 0..1000 (0,0 là góc trên-trái; 1000,1000 là góc "
+            "dưới-phải), khớp trực tiếp với lưới bước 100 trên ảnh; công cụ tự quy đổi sang pixel màn hình. "
+            "Dấu chữ thập màu đỏ kèm nhãn (x,y) đánh dấu đúng vị trí click vừa rồi. Nếu nút, liên kết, ô nhập "
+            "nhỏ hoặc sát nhau, hoặc click không đổi ảnh (screen_changed=false / dấu đỏ lệch mục tiêu), hãy "
+            "gọi desktop_zoom_region quanh vùng đó để đọc tọa độ 0..1000 chính xác trên lưới mịn 25/50. "
+            "Dùng desktop_calculate cho mọi phép tính cộng, trừ, nhân, chia, phần trăm, thuế, làm tròn và so sánh "
+            "số; không tính nhẩm. Dùng desktop_action_sequence (backend='gui_http', tối đa 8 bước) khi điền nhiều "
+            "ô/điều khiển đã nhìn rõ (dùng key='Return' giữa các dòng khi nhập nhiều dòng), giữ thao tác gửi/lưu ở "
+            "bước cuối. Với danh sách thả xuống (<select> / combobox), bấm mở rồi dùng phím Down/Up và "
+            "Return/Enter để chọn mục (không đoán tọa độ click trong menu thả xuống hay gõ mã nhiều ký tự). "
+            "Khi cần xóa/sửa chữ đã có trong ô nhập, bấm vào ô rồi dùng Ctrl+a, BackSpace (hoặc Home, Shift+End, "
+            "BackSpace) trước khi gõ. Sau mọi thao tác lưu/gửi/duyệt/từ chối, luôn xem ảnh trả về; nếu xuất hiện trang hoặc "
+            "hộp thoại xác nhận thì xác nhận và kiểm tra lại màn hình kết quả cuối. Khi cuộn tài liệu ngắn, dùng "
+            "delta vừa phải (-3 đến -5). Nếu tài liệu mở ở tab mới, bấm tab cũ trên thanh tab trình duyệt để quay lại. "
+            "Lưu quy chế vào visual_notes.policy và bằng chứng/trạng thái từng mục vào visual_notes.progress trước "
+            "khi đổi trang hoặc tab. Viết suy luận ngắn gọn 1–2 câu trước khi gọi công cụ để giữ ngữ cảnh gọn. "
+            "Nếu đề yêu cầu tệp đầu ra, dùng file_write_output và kiểm tra đủ nội dung trước khi dừng."
+        )
+    elif x11_gui:
+        system_prompt = (
+            "Thực hiện đề qua ứng dụng X11 đang hiển thị. Dùng desktop_capture_screen backend x11 "
+            "để đọc màn hình trước khi thao tác; chỉ dùng desktop, doc_read_pdf khi đề nêu PDF, "
+            "hoặc file_write_output khi đề yêu cầu tệp đầu ra. Mọi tọa độ x, y (và x1, y1, x2, y2 "
+            "của desktop_zoom_region) dùng hệ chuẩn hóa 0..1000 (0,0 là góc trên-trái; 1000,1000 là góc "
+            "dưới-phải), khớp trực tiếp với lưới bước 100 trên ảnh; công cụ tự quy đổi sang pixel màn hình. "
+            "Dấu chữ thập màu đỏ kèm nhãn (x,y) đánh dấu đúng vị trí click vừa rồi. Nếu nút, liên kết, ô bảng "
+            "hoặc ô nhập nhỏ, hoặc click không đổi ảnh (screen_changed=false / dấu đỏ lệch mục tiêu), hãy gọi "
+            "desktop_zoom_region quanh vùng đó để đọc tọa độ 0..1000 chính xác trên lưới mịn 25/50 thay vì đoán "
+            "tọa độ lân cận (trên X11 gọi zoom cũng mở lại quyền click). Dùng desktop_calculate cho mọi phép tính "
+            "cộng, trừ, nhân, chia, phần trăm, thuế, làm tròn và so sánh số; không tính nhẩm. Dùng "
+            "desktop_action_sequence (backend='x11', tối đa 8 bước) chỉ khi đã quan sát rõ điều khiển, thứ tự "
+            "trường và focus; giữ lưu/gửi là bước cuối và xem ảnh mới trả về. Không lặp lại chuỗi đã chạy dở. "
+            "Với danh sách thả xuống (<select> / combobox), bấm mở rồi dùng phím Down/Up và Return/Enter để chọn "
+            "mục (không đoán tọa độ click trong menu thả xuống hay gõ mã nhiều ký tự). Khi cần xóa/sửa chữ đã có "
+            "trong ô nhập, bấm vào ô rồi dùng chuỗi phím Home, Shift+End, BackSpace trước khi gõ giá trị mới "
+            "(vì một số ứng dụng X11 không dùng Ctrl+a để chọn toàn bộ). "
+            "Sau mọi thao tác lưu/gửi/duyệt/từ chối, luôn xem ảnh trả về và xác nhận nếu có hộp thoại/trang xác nhận. "
+            "Khi cuộn tài liệu ngắn, dùng delta vừa phải (-3 đến -5). Trước khi đổi trang hoặc mục, ghi quy chế "
+            "vào visual_notes.policy và bằng chứng từng mục vào visual_notes.progress. Viết suy luận ngắn gọn "
+            "1–2 câu trước khi gọi công cụ để giữ ngữ cảnh gọn. Khi ở chế độ phục hồi X11, có thể dùng "
+            "desktop_zoom_region hoặc phím Tab, Shift+Tab, Next/PageDown, Prior/PageUp, mũi tên và cuộn."
         )
     elif workbook_edit:
         system_prompt = (
@@ -299,12 +438,16 @@ async def run_session(*, instruction: str, model: VNPTModelClient,
         schemas = [schema for schema in schemas if schema["function"]["name"] in local_workflow[1]]
     policy_read = False
     visual_notes: dict[str, str] = {}
+    x11_recovery_required = False
+    x11_invalid_recovery_calls = 0
+    gui_recovery_required = False
+    gui_recovery_turns = 0
     workbook_validation_failed = False
     workbook_repair = "Chưa mở được workbook đầu ra hoặc danh sách sheet không khớp với nguồn. Kiểm tra và lưu lại theo đề."
     history_limit = min(settings.max_history_chars, 18000) if workbook_edit else settings.max_history_chars
+    if x11_gui or screen_only:
+        history_limit = min(history_limit, 36000)
     try:
-        if screen_only and (department := expense_department(instruction)):
-            return await run_expense_review(department, registry, ctx, model, trajectory)
         local_transform = None
         if local_workflow:
             if month := payroll_month(instruction):
@@ -384,6 +527,8 @@ async def run_session(*, instruction: str, model: VNPTModelClient,
                 if sales_report:
                     next_tool = "web_sales_report" if policy_read else "doc_read_pdf"
                     available = [schema for schema in schemas if schema["function"]["name"] == next_tool]
+                if (x11_gui and x11_recovery_required) or (screen_only and gui_recovery_required):
+                    available = _x11_recovery_schemas(available)
                 completion = await model.complete(request_messages, available, force_tool=(step == 0))
             raw = completion.message
             calls = raw.get("tool_calls") or []
@@ -391,6 +536,10 @@ async def run_session(*, instruction: str, model: VNPTModelClient,
             assistant = {k: raw[k] for k in ("role", "content", "tool_calls") if k in raw}
             assistant.setdefault("role", "assistant")
             if not calls:
+                if x11_gui and x11_recovery_required:
+                    trajectory.finish("incomplete", steps=step + 1,
+                                      note="X11 recovery still requires a visible navigation change")
+                    return "incomplete"
                 if completion.finish_reason == "length":
                     raise ModelProtocolError("Model reply was truncated; not task completion")
                 if sales_report:
@@ -412,28 +561,106 @@ async def run_session(*, instruction: str, model: VNPTModelClient,
                 raise ModelProtocolError("Invalid or duplicated tool call IDs")
             messages.append(assistant)
             image_parts = []
+            desktop_image_parts = []
+            zoom_image_parts = []
             workbook_ready = False
+            recovery_exhausted = False
             for call in calls:
                 fn = call.get("function") or {}
-                result = await registry.invoke(fn.get("name", ""), fn.get("arguments", ""), ctx)
-                if screen_only and result.ok and fn.get("name") == "desktop_perform_action":
-                    visual_notes.update(json.loads(fn["arguments"]).get("visual_notes", {}))
-                payload = _result_payload(result, settings.max_tool_output_chars, fn.get("name", ""))
+                fn_name = fn.get("name", "")
+                if recovery_exhausted:
+                    result = ToolResult.failure("GUI_RECOVERY_EXHAUSTED", "No further actions were sent after recovery stopped.")
+                    result.data["recovery_exhausted"] = True
+                else:
+                    result = await registry.invoke(fn_name, fn.get("arguments", ""), ctx)
+                if (x11_gui and x11_recovery_required and fn_name.startswith("desktop_")
+                        and result.error and result.error.code in {"INVALID_ARGUMENTS", "UNKNOWN_TOOL"}):
+                    x11_invalid_recovery_calls += 1
+                    if x11_invalid_recovery_calls >= 3:
+                        result.data["recovery_exhausted"] = True
+                is_desktop_visual = fn_name in {
+                    "desktop_capture_screen", "desktop_perform_action", "desktop_action_sequence",
+                }
+                is_zoom = fn_name == "desktop_zoom_region"
+                is_desktop_meta = is_desktop_visual or is_zoom
+                scoped_desktop = (x11_gui or screen_only) and is_desktop_visual
+                scoped_zoom = (x11_gui or screen_only) and is_zoom
+                preserve_current = (
+                    fn_name in {"desktop_perform_action", "desktop_action_sequence"}
+                    and not result.ok
+                    and (result.data.get("action_applied") is False
+                         or (result.error is not None and result.error.code == "INVALID_ARGUMENTS"))
+                )
+                if scoped_desktop and not preserve_current:
+                    messages = [m for m in messages if not (
+                        _is_desktop_label(m, "Latest desktop observation:")
+                        or _is_desktop_label(m, "Latest zoomed region:"))]
+                    zoom_image_parts = []
+                elif scoped_desktop and preserve_current:
+                    prior = next((m for m in reversed(messages)
+                                  if _is_desktop_label(m, "Latest desktop observation:")), None)
+                    if prior:
+                        desktop_image_parts = prior["content"][1:]
+                        messages.remove(prior)
+                elif scoped_zoom and result.ok:
+                    messages = [m for m in messages if not _is_desktop_label(m, "Latest zoomed region:")]
+                if (screen_only or x11_gui) and result.ok and is_desktop_visual:
+                    _merge_visual_notes(visual_notes, json.loads(fn["arguments"]).get("visual_notes", {}))
+                if x11_gui and is_desktop_meta:
+                    if (result.error and result.error.code in {
+                        "GUI_REPEATED_CLICK", "GUI_REPEATED_TRANSITION", "GUI_NAVIGATION_RECOVERY_REQUIRED",
+                    }) or result.data.get("navigation_recovery_required"):
+                        x11_recovery_required = True
+                    elif (is_zoom and result.ok) or (result.ok and result.data.get("screen_changed") is True):
+                        x11_recovery_required = False
+                        x11_invalid_recovery_calls = 0
+                    recovery_exhausted = recovery_exhausted or bool(result.data.get("recovery_exhausted"))
+                if screen_only and is_desktop_meta:
+                    if result.error and result.error.code in {"GUI_REPEATED_CLICK", "GUI_REPEATED_TRANSITION"}:
+                        gui_recovery_required = True
+                        gui_recovery_turns = 0
+                    elif gui_recovery_required:
+                        if (is_zoom and result.ok) or (result.ok and result.data.get("screen_changed") is True):
+                            gui_recovery_required = False
+                            gui_recovery_turns = 0
+                        else:
+                            gui_recovery_turns += 1
+                            if gui_recovery_turns >= 2:
+                                gui_recovery_required = False
+                                gui_recovery_turns = 0
+                if (x11_gui and result.ok and fn_name == "doc_read_pdf"
+                        and not result.data.get("unread_count") and not visual_notes.get("policy")):
+                    policy_text = result.data.get("text")
+                    if isinstance(policy_text, str) and policy_text:
+                        visual_notes["policy"] = policy_text[:4000]
+                full_payload = _result_payload(result, settings.max_tool_output_chars, fn_name)
                 trajectory.record("tool_result", step=step, tool_call_id=call["id"],
-                                  name=fn.get("name"), result=payload,
+                                  name=fn_name, result=full_payload,
                                   images=[{"mime_type": im.mime_type,
                                            "width": im.width, "height": im.height}
                                           for im in result.images])
+                payload = (_desktop_result_payload(result, fn_name)
+                           if x11_gui and is_desktop_meta else full_payload)
                 messages.append({"role": "tool", "tool_call_id": call["id"], "content": payload})
-                image_parts.extend(im.message_part() for im in result.images)
-                if workbook_edit and fn.get("name") == "core_run_shell":
+                parts = [im.message_part() for im in result.images]
+                if scoped_desktop:
+                    if parts:
+                        desktop_image_parts = parts
+                    elif not preserve_current:
+                        desktop_image_parts = []
+                elif scoped_zoom:
+                    if parts:
+                        zoom_image_parts = parts
+                else:
+                    image_parts.extend(parts)
+                if workbook_edit and fn_name == "core_run_shell":
                     data = result.data if result.ok else {}
                     stdout = str(data.get("stdout", "")).rstrip()
                     workbook_ready = data.get("exit_code") == 0 and stdout.rsplit("\n", 1)[-1] == "WORKBOOK_OK"
                 if sales_report and result.ok:
-                    if fn.get("name") == "doc_read_pdf":
+                    if fn_name == "doc_read_pdf":
                         policy_read = not result.data.get("unread_count") and bool(result.data.get("text"))
-                    elif fn.get("name") == "web_sales_report" and result.data.get("output_path"):
+                    elif fn_name == "web_sales_report" and result.data.get("output_path"):
                         trajectory.finish("completed", steps=step + 1, note="Sales report written by tool")
                         return "completed"
             if workbook_edit and workbook_ready:
@@ -449,6 +676,16 @@ async def run_session(*, instruction: str, model: VNPTModelClient,
                 messages.append({"role": "user", "content": [
                     {"type": "text", "text": "Runtime images from the preceding tools:"},
                     *image_parts]})
+            if desktop_image_parts:
+                messages.append({"role": "user", "content": [
+                    {"type": "text", "text": "Latest desktop observation:"}, *desktop_image_parts]})
+            if zoom_image_parts:
+                messages.append({"role": "user", "content": [
+                    {"type": "text", "text": "Latest zoomed region:"}, *zoom_image_parts]})
+            if recovery_exhausted:
+                trajectory.finish("incomplete", steps=step + 1,
+                                  note="X11 navigation recovery reached three attempts without visible change")
+                return "incomplete"
         trajectory.finish("step_limit", steps=settings.max_steps)
         return "step_limit"
     except BudgetExceeded:
