@@ -96,8 +96,33 @@ def _validate_action_dict(action: dict[str, Any]) -> str | None:
     return None
 
 
+_X11_KEY_ALIASES: dict[str, str] = {
+    "ctrl": "ctrl", "control": "ctrl",
+    "shift": "shift", "alt": "alt",
+    "super": "super", "meta": "super",
+    "enter": "Return", "return": "Return",
+    "esc": "Escape", "escape": "Escape",
+    "pagedown": "Next", "page_down": "Next",
+    "pageup": "Prior", "page_up": "Prior",
+    "backspace": "BackSpace",
+    "del": "Delete", "delete": "Delete",
+    "arrowdown": "Down", "down": "Down",
+    "arrowup": "Up", "up": "Up",
+    "arrowleft": "Left", "left": "Left",
+    "arrowright": "Right", "right": "Right",
+    "tab": "Tab", "home": "Home", "end": "End", "space": "space",
+}
+
+
+def _normalize_x11_key(key: str) -> str:
+    parts = [part.strip() for part in key.split("+")]
+    return "+".join(_X11_KEY_ALIASES.get(part.casefold(), part) for part in parts if part)
+
+
 def _build_x11_action_command(payload: dict[str, Any], display: str) -> str:
     data = dict(payload, display=display)
+    if data.get("type") == "key" and data.get("key"):
+        data["key"] = _normalize_x11_key(str(data["key"]))
     script = (
         "import json, os, shutil, subprocess, time\n"
         f"p = json.loads({json.dumps(data, ensure_ascii=False)!r})\n"
@@ -145,6 +170,8 @@ def _build_gui_http_action_command(payload: dict[str, Any], action_url: str, tok
                    "dy": max(-10, min(10, -payload["delta"]))}
     elif action_url == ACTION_URL and payload.get("type") == "key":
         aliases = {"Page_Down": "PageDown", "Page_Up": "PageUp", "Return": "Enter",
+                   "BackSpace": "Backspace", "ArrowDown": "Down", "ArrowUp": "Up",
+                   "ArrowLeft": "Left", "ArrowRight": "Right",
                    "ctrl": "Ctrl", "shift": "Shift", "alt": "Alt", "esc": "Escape"}
         keys = [aliases.get(key, key) for key in payload["key"].split("+")]
         payload = {"type": "key", "keys": keys}

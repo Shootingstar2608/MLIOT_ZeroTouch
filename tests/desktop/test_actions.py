@@ -73,8 +73,33 @@ def test_v1_keyboard_and_scroll_use_the_gui_wire_format():
         {"type": "scroll", "x": 760, "y": 500, "delta": -200}, ACTION_URL, "GUI_HTTP_TOKEN",))[2]
     key = shlex.split(_build_gui_http_action_command(
         {"type": "key", "key": "Page_Down"}, ACTION_URL, "GUI_HTTP_TOKEN",))[2]
+    bs = shlex.split(_build_gui_http_action_command(
+        {"type": "key", "key": "BackSpace"}, ACTION_URL, "GUI_HTTP_TOKEN",))[2]
+    down = shlex.split(_build_gui_http_action_command(
+        {"type": "key", "key": "ArrowDown"}, ACTION_URL, "GUI_HTTP_TOKEN",))[2]
     assert '{"type": "scroll", "x": 760, "y": 500, "dy": 10}' in scroll
     assert '{"type": "key", "keys": ["PageDown"]}' in key
+    assert '{"type": "key", "keys": ["Backspace"]}' in bs
+    assert '{"type": "key", "keys": ["Down"]}' in down
+
+
+@pytest.mark.parametrize("raw,expected", [
+    ("Ctrl+a", "ctrl+a"),
+    ("Shift+End", "shift+End"),
+    ("Enter", "Return"),
+    ("PageDown", "Next"),
+    ("PageUp", "Prior"),
+    ("Esc", "Escape"),
+    ("Backspace", "BackSpace"),
+    ("ArrowDown", "Down"),
+    ("del", "Delete"),
+    ("F5", "F5"),
+])
+def test_x11_key_normalization(raw, expected):
+    from team_agent.desktop.actions import _build_x11_action_command, _normalize_x11_key
+    assert _normalize_x11_key(raw) == expected
+    cmd = shlex.split(_build_x11_action_command({"type": "key", "key": raw}, ":99"))[2]
+    assert f'"key": "{expected}"' in cmd
 
 
 @pytest.mark.asyncio
