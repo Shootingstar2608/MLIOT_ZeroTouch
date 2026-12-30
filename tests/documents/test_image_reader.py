@@ -62,11 +62,12 @@ async def test_wrong_input_is_rejected_before_vision(task):
     assert not task.vision_calls
 
 
-@pytest.mark.skipif(HAS_PIL, reason="covers a task without pillow")
-async def test_missing_library_is_reported_when_pip_cannot_install(task):
-    with pytest.raises(DocumentError) as error:
-        await read_image(task, task.add("a.png", png()), "Đọc", crop=[0, 0, 10, 10])
-    assert error.value.code == "DEPENDENCY_MISSING"
+async def test_png_crop_works_without_optional_pillow(task):
+    task.replies = [ImageResult("Họ tên: Lê Thị Ngọc Anh")]
+    result = await read_image(task, task.add("a.png", png(60, 40)), "Đọc tên", crop=[0, 0, 20, 10])
+    image = task.vision_calls[0][0][0]
+    assert (image.width, image.height) == (60, 30)
+    assert result["image"]["crop"] == [0, 0, 20, 10]
 
 
 @needs_pil

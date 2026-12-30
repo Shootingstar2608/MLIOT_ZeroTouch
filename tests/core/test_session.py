@@ -47,6 +47,26 @@ async def test_bad_tool_json_becomes_feedback_without_host_execution(model_facto
     assert "INVALID_ARGUMENTS" in requests[1]["messages"][-1]["content"]
 
 
+async def test_web_recovers_truncated_reply_without_executing_partial_content(
+        model_factory, environment, tmp_path, monkeypatch):
+    import team_agent.session as session
+    async def install(*args): return {'entry_url': 'http://shop.local:8080/'}
+    async def observe(*args): return {'title': 'Task app'}
+    async def valid(*args): return True
+    monkeypatch.setattr(session, 'install_web_workflow', install)
+    monkeypatch.setattr(session, 'observe_web_entry', observe)
+    monkeypatch.setattr(session, 'validate_web_output', valid)
+    status, trace, requests = await execute(model_factory([
+        reply('partial code must never execute', finish='length'),
+        reply(calls=[tool_call()], finish='tool_calls'), reply('done'),
+    ]), environment, tmp_path, instruction='Use http://shop.local:8080/ and write /app/output/answer.json')
+    assert status == 'completed'
+    assert len(environment.commands) == 1 and environment.commands[0][0] == 'printf hello'
+    assert any(e['kind'] == 'web_reply_truncated' for e in trace['events'])
+    assert len(requests) == 3
+    assert requests[0]['max_tokens'] == 4096 and requests[1]['max_tokens'] == 8192
+
+
 async def test_truncated_text_is_not_accepted_as_completion(model_factory, environment, tmp_path):
     parts = model_factory([reply("partly done", finish="length")])
     with pytest.raises(ModelProtocolError):

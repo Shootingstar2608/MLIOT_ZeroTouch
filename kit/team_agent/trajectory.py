@@ -50,6 +50,14 @@ class Trajectory:
         self._data.update(status=status, **fields)
         self._flush()
 
+    def resume_after_gui_workflow(self) -> list[dict]:
+        verified = [dict(event) for event in self._data["events"]
+                    if event.get("kind") == "expense_verified"]
+        self._data["status"] = "running"
+        self._data.pop("note", None)
+        self.record("gui_workflow_fallback", previously_verified=verified)
+        return verified
+
     @property
     def usage(self) -> dict[str, int]:
         return dict(self._data["usage"])

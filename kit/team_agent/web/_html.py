@@ -34,7 +34,7 @@ _PREV_TEXT_RE = re.compile(
 )
 _FIRST_TEXT_RE = re.compile(r"^(?:trang\s+đầu|đầu|first)$", re.I)
 _LAST_TEXT_RE = re.compile(r"^(?:trang\s+cuối|cuối|last)$", re.I)
-_PAGINATION_QUERY_KEYS = ("page", "p", "offset", "cursor", "after")
+_PAGINATION_QUERY_KEYS = ("page", "p", "trang", "offset", "cursor", "after")
 _WS_RE = re.compile(r"[ \t\r\f\v]+")
 _ANY_WS_RE = re.compile(r"\s+")
 _DISABLED_CLASS_TOKENS = frozenset({"disabled", "is-disabled"})
@@ -82,7 +82,7 @@ def _infer_pagination_from_query(page_url: str, href: str) -> str | None:
             == Counter((k, v) for k, v in nxt_pairs if k != active_key)
         )
 
-    for key in ("page", "p"):
+    for key in ("page", "p", "trang"):
         if key in nxt_q and nxt_q[key].isdigit() and _other_params_match(key):
             nxt_num = int(nxt_q[key])
             cur_num = int(cur_q[key]) if cur_q.get(key, "").isdigit() else 1

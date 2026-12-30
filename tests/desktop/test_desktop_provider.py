@@ -1,5 +1,6 @@
 import base64
 import json
+
 import pytest
 from team_agent.contracts import ExecResult, ImageInput, ImageResult
 from team_agent.desktop import build_tools
@@ -24,7 +25,9 @@ class FakeToolContext:
         return self._remaining
 
 
-async def test_unchanged_screen_blocks_third_click_and_new_screen_allows_same_point(monkeypatch):
+async def test_unchanged_screen_blocks_third_click_and_new_screen_allows_same_point(
+    monkeypatch,
+):
     def screen(label):
         return ImageInput("image/png", base64.b64encode(label).decode(), 1280, 720)
 
@@ -43,7 +46,10 @@ async def test_unchanged_screen_blocks_third_click_and_new_screen_allows_same_po
     monkeypatch.setattr("team_agent.desktop.perform_action", perform)
     tools = {t.name: t.handler for t in build_tools(FakeToolContext(ExecResult(0)))}
     args = {"backend": "gui_http"}
-    click = {**args, "action": {"type": "click", "x": 100, "y": 200, "verify_after": True}}
+    click = {
+        **args,
+        "action": {"type": "click", "x": 100, "y": 200, "verify_after": True},
+    }
     await tools["desktop_capture_screen"](args)
     first = await tools["desktop_perform_action"](click)
     second = await tools["desktop_perform_action"](click)
@@ -58,18 +64,25 @@ async def test_unchanged_screen_blocks_third_click_and_new_screen_allows_same_po
     assert len(actions) == 3
 
 
-async def test_same_coordinates_remain_available_when_action_changes_screen(monkeypatch):
+async def test_same_coordinates_remain_available_when_action_changes_screen(
+    monkeypatch,
+):
     counter = 0
 
     async def perform(*args, **kwargs):
         nonlocal counter
         counter += 1
-        image = ImageInput("image/png", base64.b64encode(bytes([counter])).decode(), 1280, 720)
+        image = ImageInput(
+            "image/png", base64.b64encode(bytes([counter])).decode(), 1280, 720
+        )
         return {"ok": True, "images": [image]}
 
     monkeypatch.setattr("team_agent.desktop.perform_action", perform)
     tools = {t.name: t.handler for t in build_tools(FakeToolContext(ExecResult(0)))}
-    click = {"backend": "gui_http", "action": {"type": "click", "x": 100, "y": 200, "verify_after": True}}
+    click = {
+        "backend": "gui_http",
+        "action": {"type": "click", "x": 100, "y": 200, "verify_after": True},
+    }
     for _ in range(5):
         assert (await tools["desktop_perform_action"](click)).ok
     assert counter == 5
@@ -91,14 +104,19 @@ async def test_repeated_transition_warns_without_blocking_a_changed_screen(monke
     monkeypatch.setattr("team_agent.desktop.perform_action", perform)
     tools = {t.name: t.handler for t in build_tools(FakeToolContext(ExecResult(0)))}
     await tools["desktop_capture_screen"]({"backend": "gui_http"})
-    click = {"backend": "gui_http", "action": {"type": "click", "x": 100, "y": 200, "verify_after": True}}
+    click = {
+        "backend": "gui_http",
+        "action": {"type": "click", "x": 100, "y": 200, "verify_after": True},
+    }
     assert "navigation_hint" not in (await tools["desktop_perform_action"](click)).data
     assert "navigation_hint" not in (await tools["desktop_perform_action"](click)).data
     repeated = await tools["desktop_perform_action"](click)
     assert repeated.ok and repeated.data["screen_changed"] is True
     assert "repeated an earlier transition" in repeated.data["navigation_hint"]
     assert (await tools["desktop_perform_action"](click)).ok
-    assert (await tools["desktop_perform_action"](click)).error.code == "GUI_REPEATED_TRANSITION"
+    assert (
+        await tools["desktop_perform_action"](click)
+    ).error.code == "GUI_REPEATED_TRANSITION"
 
 
 async def test_screen_only_actions_request_a_screenshot_by_default(monkeypatch):
@@ -109,10 +127,15 @@ async def test_screen_only_actions_request_a_screenshot_by_default(monkeypatch):
         return {"ok": True}
 
     monkeypatch.setattr("team_agent.desktop.perform_action", perform)
-    tools = {t.name: t.handler for t in build_tools(FakeToolContext(ExecResult(0)), observe_actions=True)}
+    tools = {
+        t.name: t.handler
+        for t in build_tools(FakeToolContext(ExecResult(0)), observe_actions=True)
+    }
     action = {"type": "click", "x": 100, "y": 200}
     await tools["desktop_perform_action"]({"backend": "gui_http", "action": action})
-    await tools["desktop_perform_action"]({"backend": "gui_http", "action": {**action, "verify_after": False}})
+    await tools["desktop_perform_action"](
+        {"backend": "gui_http", "action": {**action, "verify_after": False}}
+    )
     assert flags == [True, False]
 
 
@@ -132,12 +155,14 @@ def test_build_tools_metadata_and_schema():
 
 @pytest.mark.asyncio
 async def test_capture_screen_tool_handler_success_and_failure():
-    fake_stdout = json.dumps({
-        "mime_type": "image/png",
-        "width": 1280,
-        "height": 800,
-        "data_base64": "iVBORw0KGgo=",
-    })
+    fake_stdout = json.dumps(
+        {
+            "mime_type": "image/png",
+            "width": 1280,
+            "height": 800,
+            "data_base64": "iVBORw0KGgo=",
+        }
+    )
     ctx = FakeToolContext(ExecResult(exit_code=0, stdout=fake_stdout))
     tool = {t.name: t for t in build_tools(ctx)}["desktop_capture_screen"]
 
@@ -159,10 +184,12 @@ async def test_perform_action_tool_handler_success_and_failure():
     ctx = FakeToolContext(ExecResult(exit_code=0, stdout='{"ok": true}'))
     tool = {t.name: t for t in build_tools(ctx)}["desktop_perform_action"]
 
-    res = await tool.handler({
-        "backend": "gui_http",
-        "action": {"type": "click", "x": 100, "y": 200, "save_confirmed": True},
-    })
+    res = await tool.handler(
+        {
+            "backend": "gui_http",
+            "action": {"type": "click", "x": 100, "y": 200, "save_confirmed": True},
+        }
+    )
     assert res.ok is True
     assert res.error is None
     assert res.data["backend"] == "gui_http"
@@ -170,10 +197,12 @@ async def test_perform_action_tool_handler_success_and_failure():
     assert "save_confirmed" not in res.data["details"]
     assert "save_confirmed" not in ctx.commands[0]
 
-    bad = await tool.handler({
-        "backend": "x11",
-        "action": {"type": "click", "x": 100},  # thiếu y
-    })
+    bad = await tool.handler(
+        {
+            "backend": "x11",
+            "action": {"type": "click", "x": 100},  # thiếu y
+        }
+    )
     assert bad.ok is False
     assert bad.error is not None
     assert bad.error.code == "invalid_params"

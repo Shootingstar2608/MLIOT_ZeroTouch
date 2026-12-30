@@ -41,10 +41,12 @@ def test_sales_route_requires_supported_read_only_report():
     assert not entry._supports_sales_report("Tra thông tin từ bảng tính.")
 
 
-def test_screen_only_route_has_gui_and_report_tools_without_routing_mixed_tasks():
+def test_screen_only_route_keeps_gui_tasks_with_explicit_local_documents():
     prompt = "Dùng http://gui.local:8000/v1/screenshot và /v1/action để điều khiển màn hình."
     assert entry._uses_screen_only(prompt)
-    assert not entry._uses_screen_only(prompt + " Đọc dữ liệu /app/files/quy_che.pdf.")
+    assert entry._uses_screen_only(prompt + " Đọc dữ liệu /app/files/quy_che.pdf.")
+    assert entry._uses_screen_only("Màn hình DISPLAY=:99, dùng chuột và bàn phím.")
+    assert not entry._uses_screen_only("Đọc bảng Excel /app/files/data.xlsx")
     names = {spec["function"]["name"] for spec in build_registry(object(), screen_only=True).schemas()}
     assert names == {"desktop_capture_screen", "desktop_perform_action", "file_write_output"}
 

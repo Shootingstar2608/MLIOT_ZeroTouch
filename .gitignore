@@ -34,6 +34,8 @@ batch_*.zip
 
 # Team documents are edited locally and shared separately
 /docs/
+/SPEC_TRACK2.docx
+/Tài_liệu_mô_tả_phương_thức_nộp_bài_Track_2_The_Builder_Vòng_2.pdf
 .DS_Store
 
 # Packaging output and coverage data

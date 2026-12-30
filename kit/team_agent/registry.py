@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+from dataclasses import replace
 import inspect
 import json
 import math
@@ -63,7 +64,7 @@ class ToolRegistry:
 
 
 def build_registry(ctx: ToolContext, *, sales_report: bool = False, screen_only: bool = False,
-                   workbook_edit: bool = False) -> ToolRegistry:
+                   workbook_edit: bool = False, screen_documents: tuple[str, ...] = ()) -> ToolRegistry:
     from .terminal_tools import build_tools as core
     from .documents import build_tools as documents
     from .files import build_tools as files
@@ -74,8 +75,16 @@ def build_registry(ctx: ToolContext, *, sales_report: bool = False, screen_only:
         return ToolRegistry([*(tool for tool in documents(ctx) if tool.name == "doc_read_pdf"),
                              build_sales_tool(ctx)])
     if screen_only:
-        return ToolRegistry([*desktop(ctx, observe_actions=True),
-                             *(tool for tool in files(ctx) if tool.name == "file_write_output")])
+        specs = [*desktop(ctx, observe_actions=True),
+                 *(tool for tool in files(ctx) if tool.name == "file_write_output")]
+        if screen_documents:
+            pdf = next(tool for tool in documents(ctx) if tool.name == "doc_read_pdf")
+            async def read_allowed_pdf(args):
+                if args.get("path") not in screen_documents:
+                    return ToolResult.failure("GUI_SOURCE_NOT_ALLOWED", "Only PDF paths explicitly provided in the task may be read directly")
+                return await pdf.handler(args)
+            specs.append(replace(pdf, handler=read_allowed_pdf))
+        return ToolRegistry(specs)
     if workbook_edit:
         return ToolRegistry([*core(ctx), *(tool for tool in files(ctx)
                                           if tool.name != "file_run_operation")])

@@ -4,6 +4,15 @@ from __future__ import annotations
 from team_agent.web._html import distill_html
 
 
+def test_vietnamese_trang_parameter_is_pagination_without_losing_warehouse_filter():
+    page=distill_html('<div class="trang">Trang <b>1</b>'
+        '<a href="?m=ton-kho&amp;kho=KHO-TS&amp;trang=2">2</a>'
+        '<a href="?m=ton-kho&amp;kho=KHO-HM&amp;trang=2">Kho khác</a></div>',
+        'http://shop.local/erp?m=ton-kho&kho=KHO-TS',detail='full')
+    assert page['pagination']==[{'kind':'next','text':'2',
+        'href':'http://shop.local/erp?m=ton-kho&kho=KHO-TS&trang=2'}]
+
+
 def test_distill_html_inline_markup_preserves_vietnamese_words_and_block_boundaries():
     html = (
         "<html><body>"

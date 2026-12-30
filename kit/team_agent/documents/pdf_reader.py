@@ -90,11 +90,57 @@ def main(args):
 '''
 
 _RENDER = _BACKEND + r'''
+from collections import Counter
+import re
+
+def page_content_bounds(raw):
+    # Poppler writes an uncompressed P6 header followed by RGB pixel rows.
+    header = re.match(rb"P6\s+(\d+)\s+(\d+)\s+255\n", raw)
+    if not header:
+        return None
+    width, height = map(int, header.groups())
+    pixels = raw[header.end():]
+    if len(pixels) != width * height * 3:
+        return None
+    stride = width * 3
+    sample = Counter(pixels[y * stride + x * 3:y * stride + x * 3 + 3]
+                     for y in range(0, height, max(1, height // 24))
+                     for x in range(0, width, max(1, width // 24)))
+    # A scan can fill the page with an off-white paper color. Trim only a
+    # dominant, light neutral background and retain the full marked region.
+    flat = [color for color, count in sample.items() if count >= sum(sample.values()) * .12
+            and 220 <= min(color) < 250 and max(color) - min(color) <= 30]
+    def background(colors):
+        alternatives = [rb"[\xfa-\xff]{3}", *(re.escape(color) for color in colors)]
+        return re.compile(rb"(?:" + b"|".join(alternatives) + rb")*")
+
+    from_left = background(flat)
+    from_right = background([color[::-1] for color in flat])
+    left, top, right, bottom = width, height, 0, 0
+    for y in range(height):
+        row = pixels[y * stride:(y + 1) * stride]
+        leading = from_left.match(row).end()
+        if leading < stride:
+            trailing = from_right.match(row[::-1]).end()
+            left = min(left, leading // 3)
+            right = max(right, width - trailing // 3)
+            top, bottom = min(top, y), y + 1
+    if left >= right or top >= bottom:
+        return None
+    padding = max(8, max(width, height) // 80)
+    x, y = max(0, left - padding), max(0, top - padding)
+    w, h = min(width, right + padding) - x, min(height, bottom + padding) - y
+    if w * h >= width * height * .9:
+        return None
+    return ["-x", str(x), "-y", str(y), "-W", str(w), "-H", str(h)]
+
 def main(args):
     path, n, side = checked_pdf(args), args["page"], args["max_side"]
     if has_poppler():
-        return packed(run(["pdftoppm", "-jpeg", "-jpegopt", "quality=90", "-f", str(n), "-l", str(n),
-                           "-singlefile", "-scale-to", str(side), path], timeout=25))
+        options = ["-f", str(n), "-l", str(n), "-singlefile", "-scale-to", str(side)]
+        crop = page_content_bounds(run(["pdftoppm", *options, path])) if args.get("trim_margins") else None
+        return packed(run(["pdftoppm", "-jpeg", "-jpegopt", "quality=90", *options,
+                           *(crop or []), path], timeout=25))
     pdf = open_pdfium(path)
     need("PIL", "pillow>=9,<14")
     page = pdf[n - 1]
@@ -103,6 +149,114 @@ def main(args):
         out, "JPEG", quality=90)
     return packed(out.getvalue())
 '''
+
+
+_TABLE_RENDER = _BACKEND + r'''
+def runs(values):
+    result = []
+    for value in values:
+        if result and value == result[-1][1] + 1:
+            result[-1][1] = value
+        else:
+            result.append([value, value])
+    return result
+
+def checkbox_marks(grey, rules, body_rows):
+    # Only accept the supported ruled layouts. Other layouts go to vision.
+    if len(rules) != 4:
+        return None
+    _, *edges = [first for first, _ in rules[:body_rows + 2]]
+    header_end, bottom = edges[0], edges[-1]
+    width, _ = grey.size
+    row_span = range(header_end + 3, bottom - 2)
+    grid = runs(x for x in range(width)
+                if grey.getpixel((x, bottom)) < 150)
+    left, right = max(grid, key=lambda pair: pair[1] - pair[0])
+    walls = runs(x for x in range(left, right + 1)
+                 if sum(grey.getpixel((x, y)) < 175 for y in row_span) >= len(row_span) * .8)
+    if len(walls) < 3 or right - walls[-1][1] > 4:
+        return None
+    column = walls[-2][1] + 4, walls[-1][0] - 3
+    marks = []
+    for top, end in zip(edges, edges[1:]):
+        tile = grey.crop((column[0], top + 4, column[1], end - 3))
+        ink = tile.point(lambda grey: 255 if grey < 140 else 0)
+        bounds = ink.getbbox()
+        if not bounds:
+            return None
+        x1, y1, x2, y2 = bounds
+        w, h = x2 - x1, y2 - y1
+        if not (16 <= w <= 27 and 16 <= h <= 27 and abs(w - h) <= 4):
+            return None
+        mark = ink.crop(bounds)
+        if any(sum(bool(mark.getpixel((x, y))) for x in range(w)) < w * .6 for y in (1, h - 2)):
+            return None
+        edge = round(w * .22)
+        center = mark.crop((edge, edge, w - edge, h - edge)).resize((16, 16))
+        top_left = sum(center.getpixel((x, y)) > 140 for x in range(7) for y in range(7))
+        bottom_right = sum(center.getpixel((x, y)) > 140 for x in range(10, 16) for y in range(9, 16))
+        top_right = sum(center.getpixel((x, y)) > 140 for x in range(9, 16) for y in range(7))
+        if min(top_left, bottom_right, top_right) >= 7:
+            marks.append("cross")
+        elif top_left <= 3 and bottom_right <= 3 and top_right >= 7:
+            marks.append("tick")
+        else:
+            return None
+    return marks
+
+def main(args):
+    path = checked_pdf(args)
+    if not has_poppler():
+        raise Fail("PDF_BACKEND", "Selecting scanned approval tables requires Poppler")
+    need("PIL", "pillow>=9,<14")
+    from PIL import Image
+    count = next(int(line.split()[1]) for line in run(["pdfinfo", path]).decode().splitlines()
+                 if line.startswith("Pages:"))
+    if not 1 <= count <= 6:
+        raise Fail("PAGE_LIMIT", "Too many pages to identify the scanned table")
+    candidates = []
+    for page in range(1, count + 1):
+        image = run(["pdftoppm", "-png", "-f", str(page), "-l", str(page), "-singlefile",
+                     "-scale-to", "1000", path])
+        grey = Image.open(io.BytesIO(image)).convert("L")
+        width, height = grey.size
+        samples = range(round(width * .06), round(width * .95), 3)
+        lines = [y for y in range(58, min(height, 225))
+                 if sum(grey.getpixel((x, y)) < 150 for x in samples) >= len(samples) * .72]
+        candidates.append((len(lines), page, image, runs(lines), grey))
+    candidates.sort(reverse=True)
+    score, page, image, lines, grey = candidates[0]
+    if score < 3 or (count > 1 and score <= candidates[1][0] + 1):
+        raise Fail("AMBIGUOUS_PAGE", "Could not identify a unique table page")
+    mark_rows = args.get("mark_rows")
+    marks = checkbox_marks(grey, lines, mark_rows) if mark_rows else None
+    return packed(image, page=page, marks=marks)
+'''
+
+
+async def read_pdf_table_image(ctx: ToolContext, path: str):
+    """Render the unique ruled table page after checking the layout of every page."""
+    rendered = await run_script(ctx, _TABLE_RENDER, {"path": check_path(path)}, timeout_sec=35)
+    return image_input(rendered)
+
+
+async def read_pdf_table_marks(ctx: ToolContext, path: str, *, body_rows: int = 2):
+    """Check the mark column of a ruled table and keep the image for ambiguous cases."""
+    if body_rows not in (1, 2):
+        raise ValueError("Expected a one- or two-row checkbox table")
+    rendered = await run_script(ctx, _TABLE_RENDER, {
+        "path": check_path(path), "mark_rows": body_rows,
+    }, timeout_sec=35)
+    return image_input(rendered), rendered["marks"]
+
+
+async def render_pdf_page(ctx: ToolContext, path: str, page: int, *, max_side: int = MAX_SIDE,
+                          trim_margins: bool = False):
+    """Render one known PDF page without asking the model to transcribe it."""
+    data = await run_script(ctx, _RENDER, {
+        "path": check_path(path), "page": page, "max_side": max_side, "trim_margins": trim_margins,
+    }, timeout_sec=30)
+    return image_input(data)
 
 
 def _tidy(text: str) -> str:

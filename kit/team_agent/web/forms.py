@@ -478,9 +478,10 @@ async def submit_form(
     max_chars: int = 4000,
     timeout_sec: float = 20.0,
     headers: dict[str, str] | None = None,
+    _observed_page: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Discover the real HTML form on `url`, merge `fields`, submit, and return observed state."""
-    source_page = await request_page(
+    source_page = _observed_page if _observed_page is not None else await request_page(
         ctx,
         url,
         method="GET",
@@ -491,6 +492,8 @@ async def submit_form(
         timeout_sec=timeout_sec,
         include_raw_forms=True,
     )
+    if _observed_page is not None and source_page.get('final_url') != url:
+        return _error_dict('WEB_FORM_SOURCE_MISMATCH', 'Observed response belongs to a different URL.')
     if not source_page.get("ok"):
         return source_page
 
@@ -570,6 +573,7 @@ async def submit_form(
             allowed_hosts=allowed_hosts,
             max_chars=max_chars,
             timeout_sec=timeout_sec,
+            include_raw_forms=True,
         )
     else:
         submitted_url = action
@@ -590,6 +594,7 @@ async def submit_form(
             allowed_hosts=allowed_hosts,
             max_chars=max_chars,
             timeout_sec=timeout_sec,
+            include_raw_forms=True,
         )
 
     if not resp.get("ok"):
@@ -621,4 +626,7 @@ async def submit_form(
         "cookies_received": resp["cookies_received"],
         "auth_required_suspected": resp["auth_required_suspected"],
         "outcome_observed": _classify_observed_outcome(resp),
+        **({"response_page": {key: resp[key] for key in (
+            'ok', 'final_url', 'status', 'forms', '_parsed_forms', 'text_preview',
+        ) if key in resp}} if resp.get('_parsed_forms') else {}),
     }

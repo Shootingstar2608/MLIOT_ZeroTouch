@@ -9,6 +9,29 @@ import pytest
 from team_agent.web.forms import submit_form
 
 
+async def test_confirmation_form_survives_post_only_response_without_refetch(make_ctx):
+    requests = []
+    headers = [('Content-Type', 'text/html; charset=utf-8')]
+    def handler(req):
+        requests.append((req['method'], req['target']))
+        if req['target'] == '/edit':
+            return 200, headers, b'<form action="/review" method="post"><input name="price"><button>Save</button></form>'
+        if req['target'] == '/review':
+            assert req['method'] == 'POST', 'Confirmation endpoint must never be fetched with GET'
+            return 200, headers, b'<form action="/commit" method="post"><input type="hidden" name="csrf" value="one-use"><input type="hidden" name="price" value="123"><button name="confirm" value="yes">Confirm</button></form>'
+        assert req['target'] == '/commit' and req['method'] == 'POST'
+        fields = dict(urllib.parse.parse_qsl(req['body'].decode()))
+        assert fields == {'csrf': 'one-use', 'price': '123', 'confirm': 'yes'}
+        return 200, headers, b'<p>Saved</p>'
+    ctx = make_ctx(handler)
+    first = await submit_form(ctx, 'http://crm.local/edit', {'price': '123'})
+    assert first['response_page']['_parsed_forms']
+    second = await submit_form(ctx, first['final_url'], {},
+                               _observed_page=first['response_page'], submitter='Confirm')
+    assert second['ok']
+    assert requests == [('GET', '/edit'), ('POST', '/review'), ('POST', '/commit')]
+
+
 async def test_submit_form_base_href_csrf_readonly_fieldset_legend_select_checkbox_radio(make_ctx):
     source_html = (
         '<html><head><base href="/crm/v2/"></head><body>'

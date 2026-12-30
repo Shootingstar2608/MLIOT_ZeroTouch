@@ -5,9 +5,10 @@ import pytest
 from team_agent.contracts import ExecResult, ImageResult, ModelProtocolError
 from team_agent.documents import pdf_reader
 from team_agent.documents._runtime import DocumentError
-from team_agent.documents.pdf_reader import _is_garbled, _tidy, _vision_reason, read_pdf
+from team_agent.documents.pdf_reader import _is_garbled, _tidy, _vision_reason, read_pdf, render_pdf_page
 
 from .builders import pdf, png, scan_page, text_page
+from .conftest import HAS_POPPLER
 
 LONG = "Hợp đồng số 00123 ký tại Hà Nội, giá trị 1.250.000 đồng."
 
@@ -54,6 +55,17 @@ async def test_crossed_out_text_needs_visual_mode(pdf_task):
     pdf_task.replies = [ImageResult("[gạch: 1.250.000] 1.200.000")]
     seen = await read_pdf(pdf_task, path, visual=True)
     assert "[gạch: 1.250.000] 1.200.000" in seen["text"] and "text_layer" in seen["text"]
+
+
+@pytest.mark.skipif(not HAS_POPPLER, reason="Poppler is required for margin trimming")
+async def test_render_pdf_trims_blank_margins_without_rescaling_content(task):
+    path = task.add("form.pdf", pdf([text_page("Short entry", strike=True)]))
+    full = await render_pdf_page(task, path, 1, max_side=1000)
+    cropped = await render_pdf_page(task, path, 1, max_side=1000, trim_margins=True)
+    assert full.height == 1000
+    assert 402 < cropped.width < full.width  # The line crosses 360 PDF points.
+    assert cropped.height < full.height / 4
+    assert not task.vision_calls
 
 
 async def test_visual_mode_keeps_text_when_vision_is_deferred(pdf_task):

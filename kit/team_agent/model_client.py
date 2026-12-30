@@ -18,6 +18,7 @@ from .budget import TaskBudget
 from .config import ALLOWED_MODELS, AgentSettings
 from .contracts import ImageInput, ImageResult, ModelProtocolError
 from .trajectory import Trajectory
+from .gateway_pacing import gateway_pacer
 
 _RATE_LIMIT_BACKOFF_SECONDS = (5, 15, 45)
 _MIN_RETRY_REQUEST_SECONDS = 2
@@ -75,43 +76,57 @@ class VNPTModelClient:
                  budget: TaskBudget, settings: AgentSettings, trajectory: Trajectory,
                  client: Any | None = None):
         parsed = urlsplit(base_url)
-        if (parsed.scheme != "https" or parsed.hostname != "api.genai.vnpt.vn"
-                or parsed.path.rstrip("/") != "/llm/v1" or parsed.username
-                or parsed.password or parsed.query or parsed.fragment
-                or parsed.port not in (None, 443)):
-            raise ValueError("Use the competition's documented VNPT gateway")
+        if (parsed.scheme not in ("http", "https") or not parsed.hostname
+                or parsed.username or parsed.password or parsed.query or parsed.fragment):
+            raise ValueError("Harbor must provide a valid HTTP(S) model gateway URL")
         if not api_key or not models or set(models) - ALLOWED_MODELS:
             raise ValueError("A key and competition model list are required")
         self.models = models
         self._budget = budget
         self._settings = settings
         self._trajectory = trajectory
+        self._web_pacer = gateway_pacer(base_url, api_key) if client is None else None
+        self._pacer = None
         self._client = client or AsyncOpenAI(base_url=base_url, api_key=api_key,
                                            max_retries=0, timeout=settings.request_timeout_sec)
+
+    def enable_web_pacing(self) -> None:
+        """Opt in only for the Web workflow; preserve existing non-Web timing."""
+        self._pacer = self._web_pacer
 
     async def close(self) -> None:
         await self._client.close()
 
     async def complete(self, messages: list[dict], tools: list[dict] | None = None,
                        *, purpose: str = "agent", json_response: bool = False,
-                       force_tool: bool = False) -> Completion:
+                       force_tool: bool = False, record_content: bool = True,
+                       retry_until_deadline: bool = False, model_name: str | None = None,
+                       max_output_tokens: int | None = None) -> Completion:
+        if model_name is not None and model_name not in ALLOWED_MODELS:
+            raise ValueError("Requested model is outside the competition model list")
+        if model_name is not None and model_name not in self.models:
+            raise ValueError("Requested model was not supplied in VNPTAI_MODELS")
+        if max_output_tokens is not None and (type(max_output_tokens) is not int or not 1 <= max_output_tokens <= 8192):
+            raise ValueError('Invalid per-request output token allowance')
         kwargs: dict[str, Any] = {
-            "model": self.models[0], "messages": messages,
-            "max_tokens": self._settings.max_tokens, "stream": False}
+            "model": model_name or self.models[0], "messages": messages,
+            "max_tokens": max_output_tokens or self._settings.max_tokens, "stream": False}
         if tools:
             kwargs.update(tools=tools, tool_choice="required" if force_tool else "auto",
                           parallel_tool_calls=False)
         if json_response:
             kwargs["response_format"] = {"type": "json_object"}
         request_size = _request_size(messages, tools)
-        response, attempts = await self._request(kwargs, purpose, request_size)
+        response, attempts = await self._request(
+            kwargs, purpose, request_size, retry_until_deadline=retry_until_deadline)
         if not response.id or not response.choices:
             raise ModelProtocolError("Gateway response is missing an ID or choice")
         choice = response.choices[0]
         raw = choice.message.model_dump(exclude_none=True)
         usage = response.usage.model_dump() if response.usage else {}
         self._trajectory.model_response(
-            response_id=response.id, model=kwargs["model"], message=raw,
+            response_id=response.id, model=kwargs["model"],
+            message=raw if record_content else {"role": raw.get("role", "assistant")},
             usage={k: int(usage.get(k, 0) or 0) for k in
                    ("prompt_tokens", "completion_tokens", "total_tokens")},
             finish_reason=choice.finish_reason, purpose=purpose,
@@ -119,19 +134,24 @@ class VNPTModelClient:
         return Completion(response.id, raw, choice.finish_reason)
 
     async def _request(self, kwargs: dict[str, Any], purpose: str,
-                       request_size: dict[str, int]) -> tuple[Any, int]:
+                       request_size: dict[str, int], *, retry_until_deadline: bool) -> tuple[Any, int]:
         started = monotonic()
         # Vision can run within a tool's own timeout. Share one request window
         # across its attempts, including the waits between them.
-        window = (self._settings.request_timeout_sec if purpose == "vision"
+        window = (self._settings.request_timeout_sec if purpose == "vision" and not retry_until_deadline
                   else self._budget.remaining_seconds())
         rate_limits = 0
         timeout_retried = False
         for attempt in range(1, len(_RATE_LIMIT_BACKOFF_SECONDS) + 3):
+            if self._pacer:
+                await self._pacer.wait(lambda: min(self._budget.remaining_seconds(),
+                                                 window - (monotonic() - started)))
             timeout = self._budget.limit(self._settings.request_timeout_sec)
             timeout = min(timeout, window - (monotonic() - started))
             try:
                 response = await self._client.chat.completions.create(**kwargs, timeout=timeout)
+                if self._pacer:
+                    self._pacer.succeeded()
                 return response, attempt
             except (RateLimitError, APITimeoutError) as error:
                 elapsed = monotonic() - started
@@ -162,6 +182,8 @@ class VNPTModelClient:
                     outcome=reason, **request_size)
                 if reason != "retry":
                     raise
+                if self._pacer and isinstance(error, RateLimitError):
+                    self._pacer.limited(delay)
                 await asyncio.sleep(delay)
                 if min(self._budget.remaining_seconds(), window - (monotonic() - started)) <= 0:
                     raise

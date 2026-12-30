@@ -33,9 +33,9 @@ def _supports_sales_report(instruction: str) -> bool:
 
 def _uses_screen_only(instruction: str) -> bool:
     text = instruction.casefold()
-    return all(part in text for part in ("http://gui.local:8000", "/v1/screenshot", "/v1/action")) and not any(
-        path in text for path in ("/app/files/", "/app/inputs/", "http://mail.local", "http://shop.local")
-    )
+    return ('http://gui.local:8000' in text or 'display=:99' in text
+            or 'display = :99' in text)
+
 
 
 class TeamAgent(BaseAgent):
@@ -77,7 +77,8 @@ class TeamAgent(BaseAgent):
             workbook_edit = workbook_edit_paths(instruction)
             status = await run_session(instruction=instruction, model=model, ctx=ctx,
                                        registry=build_registry(ctx, sales_report=sales_report, screen_only=screen_only,
-                                                               workbook_edit=workbook_edit is not None),
+                                                               workbook_edit=workbook_edit is not None,
+                                                               screen_documents=tuple(re.findall(r"/app/(?:files|inputs)/[^`\s*]+\.pdf", instruction))),
                                        trajectory=trajectory, settings=settings,
                                        sales_report=sales_report, screen_only=screen_only, workbook_edit=workbook_edit)
             context.metadata = {**(context.metadata or {}), "session_status": status}
