@@ -45,8 +45,56 @@ def test_screen_only_route_has_gui_and_report_tools_without_routing_mixed_tasks(
     prompt = "Dùng http://gui.local:8000/v1/screenshot và /v1/action để điều khiển màn hình."
     assert entry._uses_screen_only(prompt)
     assert not entry._uses_screen_only(prompt + " Đọc dữ liệu /app/files/quy_che.pdf.")
+    procurement = (
+        "Mở hộp thư trên Chromium (http://gui.local:8000) đọc Quy chế mua sắm (PDF) và báo giá. "
+        "Trả lời 1 thư tờ trình với Nhà cung cấp đề xuất, Tổng giá trị, Báo giá bị loại; "
+        "ghi /app/output/answer.json."
+    )
+    assert entry._uses_screen_only(procurement)
+    assert not entry._uses_screen_only(procurement + " Đọc http://mail.local:8080/api.")
     names = {spec["function"]["name"] for spec in build_registry(object(), screen_only=True).schemas()}
-    assert names == {"desktop_capture_screen", "desktop_perform_action", "file_write_output"}
+    assert names == {
+        "desktop_capture_screen", "desktop_perform_action", "desktop_action_sequence",
+        "desktop_zoom_region", "desktop_calculate", "file_write_output",
+    }
+
+
+def test_x11_route_is_explicit_and_limits_tools_to_instruction_files():
+    prompt = "Use the X11 display :99 to review /app/files/quy_che_quy_tien.pdf and save /app/output/answer.json."
+    assert entry._uses_x11_gui(prompt)
+    names = {spec["function"]["name"] for spec in build_registry(
+        object(), x11_gui=True, instruction=prompt).schemas()}
+    assert names == {
+        "desktop_capture_screen", "desktop_perform_action", "desktop_action_sequence",
+        "desktop_zoom_region", "desktop_calculate", "doc_read_pdf", "file_write_output",
+    }
+    viewer = "Use the X11 display :99 to inspect the invoice viewer. Output is prohibited under /app/output/."
+    assert entry._uses_x11_gui(viewer)
+    viewer_names = {spec["function"]["name"] for spec in build_registry(
+        object(), x11_gui=True, instruction=viewer).schemas()}
+    assert viewer_names == {
+        "desktop_capture_screen", "desktop_perform_action", "desktop_action_sequence",
+        "desktop_zoom_region", "desktop_calculate",
+    }
+    assert not entry._uses_x11_gui("Use http://gui.local:8000/v1/screenshot and /v1/action.")
+
+
+def test_screen_only_routes_any_gui_http_task_without_keywords():
+    generic = "Mở http://gui.local:8000 để xử lý yêu cầu nội bộ và ghi /app/output/answer.json."
+    assert entry._uses_screen_only(generic)
+    assert not entry._uses_screen_only(generic + " Tham khảo /app/inputs/data.xlsx.")
+    assert not entry._uses_screen_only(generic + " Đọc http://shop.local:8080/api.")
+
+
+def test_general_desktop_calculator_is_available_on_all_x11_and_screen_only_routes():
+    for kwargs in (
+        {"screen_only": True, "instruction": "http://gui.local:8000"},
+        {"x11_gui": True, "instruction": "Use X11 display :99 to inspect an invoice form."},
+    ):
+        names = {spec["function"]["name"] for spec in build_registry(object(), **kwargs).schemas()}
+        assert "desktop_calculate" in names
+        assert "desktop_zoom_region" in names
+        assert "desktop_reconcile_invoice" not in names
 
 
 def test_workbook_edit_route_only_exposes_relevant_tools():

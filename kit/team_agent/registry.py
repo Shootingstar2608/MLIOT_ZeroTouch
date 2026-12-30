@@ -63,6 +63,7 @@ class ToolRegistry:
 
 
 def build_registry(ctx: ToolContext, *, sales_report: bool = False, screen_only: bool = False,
+                   x11_gui: bool = False, instruction: str = "",
                    workbook_edit: bool = False) -> ToolRegistry:
     from .terminal_tools import build_tools as core
     from .documents import build_tools as documents
@@ -74,8 +75,17 @@ def build_registry(ctx: ToolContext, *, sales_report: bool = False, screen_only:
         return ToolRegistry([*(tool for tool in documents(ctx) if tool.name == "doc_read_pdf"),
                              build_sales_tool(ctx)])
     if screen_only:
-        return ToolRegistry([*desktop(ctx, observe_actions=True),
+        return ToolRegistry([*desktop(ctx, observe_actions=True, action_sequences=True,
+                                      annotate_grid=True, zoom_and_calc=True, normalized_coords=True),
                              *(tool for tool in files(ctx) if tool.name == "file_write_output")])
+    if x11_gui:
+        needed = []
+        if re.search(r"/app/files/[^\s`'\"]+\.pdf\b", instruction, re.I):
+            needed.extend(tool for tool in documents(ctx) if tool.name == "doc_read_pdf")
+        if re.search(r"/app/output/[^\s`'\"]+\.(?:json|csv|xlsx)\b", instruction, re.I):
+            needed.extend(tool for tool in files(ctx) if tool.name == "file_write_output")
+        return ToolRegistry([*desktop(ctx, observe_actions=True, action_sequences=True,
+                                      annotate_grid=True, zoom_and_calc=True, normalized_coords=True), *needed])
     if workbook_edit:
         return ToolRegistry([*core(ctx), *(tool for tool in files(ctx)
                                           if tool.name != "file_run_operation")])

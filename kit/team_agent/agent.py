@@ -33,9 +33,19 @@ def _supports_sales_report(instruction: str) -> bool:
 
 def _uses_screen_only(instruction: str) -> bool:
     text = instruction.casefold()
-    return all(part in text for part in ("http://gui.local:8000", "/v1/screenshot", "/v1/action")) and not any(
-        path in text for path in ("/app/files/", "/app/inputs/", "http://mail.local", "http://shop.local")
-    )
+    forbidden = any(path in text for path in ("/app/files/", "/app/inputs/", "http://mail.local", "http://shop.local"))
+    if forbidden:
+        return False
+    return "http://gui.local:8000" in text
+
+
+def _uses_x11_gui(instruction: str) -> bool:
+    text = instruction.casefold()
+    explicit_x11 = any(marker in text for marker in (
+        "display=:99", "display :99", "backend x11", "x11 display",
+    )) or ("xvfb" in text and "xdotool" in text)
+    return (explicit_x11 and not _uses_screen_only(instruction)
+            and not any(url in text for url in ("http://", "https://")))
 
 
 class TeamAgent(BaseAgent):
@@ -74,12 +84,15 @@ class TeamAgent(BaseAgent):
                                    model=model, scratch_dir=self.logs_dir / "scratch")
             sales_report = _supports_sales_report(instruction)
             screen_only = _uses_screen_only(instruction)
+            x11_gui = _uses_x11_gui(instruction)
             workbook_edit = workbook_edit_paths(instruction)
             status = await run_session(instruction=instruction, model=model, ctx=ctx,
                                        registry=build_registry(ctx, sales_report=sales_report, screen_only=screen_only,
+                                                               x11_gui=x11_gui, instruction=instruction,
                                                                workbook_edit=workbook_edit is not None),
                                        trajectory=trajectory, settings=settings,
-                                       sales_report=sales_report, screen_only=screen_only, workbook_edit=workbook_edit)
+                                       sales_report=sales_report, screen_only=screen_only, x11_gui=x11_gui,
+                                       workbook_edit=workbook_edit)
             context.metadata = {**(context.metadata or {}), "session_status": status}
         except BaseException as exc:
             trajectory.finish("cancelled" if isinstance(exc, asyncio.CancelledError)
