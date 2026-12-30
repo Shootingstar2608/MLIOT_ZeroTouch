@@ -36,6 +36,11 @@ batch_*.zip
 /docs/
 /SPEC_TRACK2.docx
 /Tài_liệu_mô_tả_phương_thức_nộp_bài_Track_2_The_Builder_Vòng_2.pdf
+# Local one-off validation runs; these depend on task assets and job manifests.
+/scripts/evaluation/
+/scripts/retry_cd_docker_failures.py
+/scripts/run_e_baseline.py
+/scripts/run_g1_reliability.py
 .DS_Store
 
 # Packaging output and coverage data
