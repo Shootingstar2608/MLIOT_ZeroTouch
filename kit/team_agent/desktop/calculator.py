@@ -232,9 +232,14 @@ def _eval_node(node: ast.AST, env: dict[str, Any]) -> Any:
         return _eval_node(node.body, env) if bool(_eval_node(node.test, env)) else _eval_node(node.orelse, env)
 
     if isinstance(node, ast.Call):
-        if not isinstance(node.func, ast.Name) or node.keywords:
-            raise ValueError("Only direct calls to safe math functions without keyword args are allowed.")
+        if not isinstance(node.func, ast.Name):
+            raise ValueError("Only direct calls to safe math functions are allowed.")
         eval_args = [_eval_node(arg, env) for arg in node.args]
+        if node.keywords:
+            if (node.func.id != "round" or len(node.keywords) != 1
+                    or node.keywords[0].arg != "ndigits" or len(eval_args) != 1):
+                raise ValueError("Only direct calls to safe math functions without keyword args are allowed.")
+            eval_args.append(_eval_node(node.keywords[0].value, env))
         return _call_builtin(node.func.id, eval_args)
 
     raise ValueError(f"Unsupported syntax node: {type(node).__name__}")
