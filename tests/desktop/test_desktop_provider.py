@@ -561,3 +561,52 @@ async def test_repeated_unchanged_key_warns_blocks_and_resets(monkeypatch):
     assert (await tools["desktop_perform_action"](down)).ok
     next_shot[0] = changed
     assert (await tools["desktop_perform_action"](down)).ok
+
+
+async def test_visual_notes_limits_and_consecutive_scroll_guard(monkeypatch):
+    from team_agent.desktop.visual_grounding import encode_png
+    rows = [bytearray(b"\xfa\xfa\xfa" * 200) for _ in range(150)]
+    raw_img = ImageInput("image/png", base64.b64encode(encode_png(200, 150, rows)).decode("ascii"), 200, 150)
+    rows2 = [bytearray(b"\xee\xee\xee" * 200) for _ in range(150)]
+    changed_img = ImageInput("image/png", base64.b64encode(encode_png(200, 150, rows2)).decode("ascii"), 200, 150)
+    next_img = [raw_img]
+
+    async def capture(*args, **kwargs):
+        return {"ok": True, "images": [raw_img]}
+
+    async def perform(*args, **kwargs):
+        return {"ok": True, "images": [next_img[0]]}
+
+    monkeypatch.setattr("team_agent.desktop.capture_screen", capture)
+    monkeypatch.setattr("team_agent.desktop.perform_action", perform)
+    specs = {t.name: t for t in build_tools(
+        FakeToolContext(ExecResult(0)), observe_actions=True, action_sequences=True, zoom_and_calc=True,
+    )}
+    assert specs["desktop_perform_action"].parameters["properties"]["visual_notes"]["properties"]["policy"]["maxLength"] == 4000
+    assert specs["desktop_perform_action"].parameters["properties"]["visual_notes"]["properties"]["progress"]["maxLength"] == 3000
+    assert specs["desktop_action_sequence"].parameters["properties"]["visual_notes"]["properties"]["policy"]["maxLength"] == 4000
+    assert specs["desktop_action_sequence"].parameters["properties"]["visual_notes"]["properties"]["progress"]["maxLength"] == 3000
+
+    tools = {name: spec.handler for name, spec in specs.items()}
+    await tools["desktop_capture_screen"]({"backend": "gui_http"})
+    scroll = {"backend": "gui_http", "action": {"type": "scroll", "delta": -1}}
+    results = [await tools["desktop_perform_action"](scroll) for _ in range(5)]
+    assert all(r.ok for r in results)
+    assert "navigation_hint" not in results[1].data
+    assert "navigation_hint" in results[2].data
+    blocked = await tools["desktop_perform_action"](scroll)
+    assert not blocked.ok and blocked.error.code == "GUI_REPEATED_SCROLL" and blocked.data["action_applied"] is False
+
+    # Unchanged click on blank space MUST NOT reset scroll counter
+    assert (await tools["desktop_perform_action"]({
+        "backend": "gui_http", "action": {"type": "click", "x": 100, "y": 100},
+    })).ok
+    still_blocked = await tools["desktop_perform_action"](scroll)
+    assert not still_blocked.ok and still_blocked.error.code == "GUI_REPEATED_SCROLL"
+
+    # A click that changes the screen resets the scroll counter
+    next_img[0] = changed_img
+    assert (await tools["desktop_perform_action"]({
+        "backend": "gui_http", "action": {"type": "click", "x": 120, "y": 120},
+    })).ok
+    assert (await tools["desktop_perform_action"](scroll)).ok

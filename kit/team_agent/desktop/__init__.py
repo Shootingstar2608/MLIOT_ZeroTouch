@@ -28,6 +28,7 @@ class _ScreenProgress:
     unchanged_clicks: Counter[tuple[int, int]] = field(default_factory=Counter)
     unchanged_keys: Counter[str] = field(default_factory=Counter)
     unchanged_cluster: deque[tuple[int, int]] = field(default_factory=lambda: deque(maxlen=8))
+    consecutive_scrolls: int = 0
     out_of_bounds_clicks: Counter[tuple[int, int]] = field(default_factory=Counter)
     recent_clicks: deque[tuple[bytes, tuple[int, int], bytes]] = field(default_factory=lambda: deque(maxlen=6))
     navigation_recovery_required: bool = False
@@ -183,6 +184,7 @@ def build_tools(ctx: ToolContext, *, observe_actions: bool = False,
         changed = progress.observe(images)
         progress.last_click = None
         progress.last_click_label = None
+        progress.consecutive_scrolls = 0
         metadata = {k: v for k, v in res.items() if k not in {"ok", "images"}}
         if normalized_coords:
             metadata["coord_space"] = "0..1000"
@@ -313,6 +315,13 @@ def build_tools(ctx: ToolContext, *, observe_actions: bool = False,
                 "This click already led from the current screen to the same destination twice. "
                 "No click was sent. Check task progress and choose a different route through the visible UI.",
             ))
+        if action_type == "scroll" and progress.consecutive_scrolls >= 5:
+            return ToolResult(False, {"action_applied": False}, ToolError(
+                "GUI_REPEATED_SCROLL",
+                "Five consecutive scrolls without meaningful interaction. For short PDFs use delta=-1/-2, "
+                "zoom out ('-') or desktop_zoom_region, save verified notes into visual_notes.policy, "
+                "and switch back to the working tab or interact with a visible control.",
+            ))
         key_norm = str(action.get("key", "")).casefold() if action_type == "key" else ""
         if key_norm and progress.unchanged_keys[key_norm] >= 3:
             return ToolResult(False, {"action_applied": False}, ToolError(
@@ -389,6 +398,17 @@ def build_tools(ctx: ToolContext, *, observe_actions: bool = False,
                 progress.unchanged_keys.clear()
         elif action_type != "key":
             progress.unchanged_keys.clear()
+        if action_type == "scroll":
+            progress.consecutive_scrolls += 1
+            if progress.consecutive_scrolls >= 3:
+                data["navigation_hint"] = (
+                    "Multiple consecutive scrolls without meaningful interaction. Use delta=-1/-2 or zoom out, "
+                    "save what you read into visual_notes.policy, and switch tabs or interact with a control."
+                )
+        elif action_type in {"type", "key", "drag", "double_click"}:
+            progress.consecutive_scrolls = 0
+        elif action_type in {"click", "right_click"} and changed is True:
+            progress.consecutive_scrolls = 0
         if (point is not None and before is not None and progress.fingerprint is not None
                 and progress.repeated_transition(before, point, progress.fingerprint)):
             data["navigation_hint"] = (
@@ -471,6 +491,7 @@ def build_tools(ctx: ToolContext, *, observe_actions: bool = False,
                    "matching the overlaid grid; the tool maps them to actual pixels automatically. "
                    if normalized_coords else
                    "Supports optional src_size/dst_size/crop_offset for coordinate mapping. ")
+                + "For 'drag', pass start (x, y) and end (to_x, to_y) — never from_x/from_y. "
                 + "Set action.verify_after=true whenever you need to see the screen after the action. "
                 "The tool returns the new screenshot in the same response. Supply expected_text "
                 "only when separately verifying a specific visible save confirmation."
@@ -544,8 +565,8 @@ def build_tools(ctx: ToolContext, *, observe_actions: bool = False,
                         "type": "object",
                         "description": "Optional task notes from screenshots already seen. Preserved across later turns.",
                         "properties": {
-                            "policy": {"type": "string", "maxLength": 1000},
-                            "progress": {"type": "string", "maxLength": 1400},
+                            "policy": {"type": "string", "maxLength": 4000},
+                            "progress": {"type": "string", "maxLength": 3000},
                         },
                         "additionalProperties": False,
                     },
@@ -706,7 +727,8 @@ def build_tools(ctx: ToolContext, *, observe_actions: bool = False,
                             "matching the overlaid grid; the tool maps them to actual pixels automatically. "
                             if normalized_coords else "")
                          + "Use only controls and focus order already observed on screen; keep save/submit as "
-                         "the final action. Stops at the first failure and reports completed steps. Returns "
+                         "the final action. For 'drag', pass start (x, y) and end (to_x, to_y) — never from_x/from_y. "
+                         "Stops at the first failure and reports completed steps. Returns "
                          "a fresh final screenshot."),
             parameters={
                 "type": "object",
@@ -721,8 +743,8 @@ def build_tools(ctx: ToolContext, *, observe_actions: bool = False,
                     "gui_url": {"type": "string"},
                     "token_env": {"type": "string"},
                     "visual_notes": {"type": "object", "properties": {
-                        "policy": {"type": "string", "maxLength": 1000},
-                        "progress": {"type": "string", "maxLength": 1400},
+                        "policy": {"type": "string", "maxLength": 4000},
+                        "progress": {"type": "string", "maxLength": 3000},
                     }, "additionalProperties": False},
                     "actions": {"type": "array", "minItems": 1, "maxItems": 8, "items": {
                         "type": "object", "properties": {
@@ -797,6 +819,7 @@ def build_tools(ctx: ToolContext, *, observe_actions: bool = False,
             elif backend != "x11":
                 progress.reset_unchanged_navigation()
                 meta["recovery_cleared"] = True
+            progress.consecutive_scrolls = 0
             return ToolResult(True, meta, images=[zoomed_img])
 
         async def _handle_calculate(args: dict[str, Any]) -> ToolResult:
@@ -838,6 +861,8 @@ def build_tools(ctx: ToolContext, *, observe_actions: bool = False,
             description=("Evaluate 1 to 30 exact Decimal arithmetic expressions (supports variable assignment, "
                          "+, -, *, /, //, %, **, comparisons, ternary a if cond else b, lists/tuples, and safe "
                          "functions: Decimal, round (ROUND_HALF_UP), floor, ceil, int, abs, min, max, sum, len). "
+                         "Pure math expressions on Decimal/numbers/lists/tuples only — no attribute access, methods, "
+                         "datetime objects, or imports. "
                          "Use for all sums, taxes, percentages, rounding, and numeric checks instead of mental math."),
             parameters={
                 "type": "object",
