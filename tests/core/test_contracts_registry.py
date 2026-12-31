@@ -16,10 +16,16 @@ def test_model_list_rejects_missing_external_and_duplicate_models(value):
 
 
 def test_settings_reserve_time_before_competition_hard_timeout():
+    defaults = AgentSettings()
+    assert defaults.max_steps == 120
+    assert defaults.max_task_tokens == 1_500_000
     with pytest.raises(ValueError):
         AgentSettings(task_timeout_sec=600)
     with pytest.raises(ValueError):
         AgentSettings(max_steps=1.5)
+    for bad_tokens in (0, -1, 1.5):
+        with pytest.raises(ValueError):
+            AgentSettings(max_task_tokens=bad_tokens)
     with pytest.raises(ValueError):
         AgentSettings(request_timeout_sec=float("nan"))
     now = [1.0]

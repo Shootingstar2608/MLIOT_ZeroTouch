@@ -359,11 +359,19 @@ async def run_session(*, instruction: str, model: VNPTModelClient,
             "Return/Enter để chọn mục (không đoán tọa độ click trong menu thả xuống hay gõ mã nhiều ký tự). "
             "Khi cần xóa/sửa chữ đã có trong ô nhập, bấm vào ô rồi dùng Ctrl+a, BackSpace (hoặc Home, Shift+End, "
             "BackSpace) trước khi gõ. Sau mọi thao tác lưu/gửi/duyệt/từ chối, luôn xem ảnh trả về; nếu xuất hiện trang hoặc "
-            "hộp thoại xác nhận thì xác nhận và kiểm tra lại màn hình kết quả cuối. Khi cuộn tài liệu ngắn, dùng "
-            "delta vừa phải (-3 đến -5). Nếu tài liệu mở ở tab mới, bấm tab cũ trên thanh tab trình duyệt để quay lại. "
-            "Lưu quy chế vào visual_notes.policy và bằng chứng/trạng thái từng mục vào visual_notes.progress trước "
-            "khi đổi trang hoặc tab. Viết suy luận ngắn gọn 1–2 câu trước khi gọi công cụ để giữ ngữ cảnh gọn. "
-            "Nếu đề yêu cầu tệp đầu ra, dùng file_write_output và kiểm tra đủ nội dung trước khi dừng."
+            "hộp thoại xác nhận thì xác nhận và kiểm tra lại màn hình kết quả cuối. "
+            "Khi màn hình đã hiện thông báo đã lưu thành công (Đã lưu...), ghi vào visual_notes.progress "
+            "và chuyển ngay sang mục tiếp theo — không quay lại lưu lại mục vừa lưu. Khi xem PDF trong trình duyệt: "
+            "dùng desktop_zoom_region hoặc nút thu nhỏ '-' trên thanh công cụ để thấy trọn trang; khi cuộn tài liệu "
+            "ngắn chỉ dùng delta=-1 hoặc -2 (tránh -5/+10 dễ trượt vào khoảng trắng). Đọc tối đa 2–3 lượt, ghi đầy "
+            "đủ quy chế vào visual_notes.policy rồi quay ngay về tab làm việc. Nếu trang danh sách có ô Lọc/Tìm kiếm "
+            "hoặc bộ lọc trạng thái, hãy dùng bộ lọc trước thay vì cuộn tay qua nhiều dòng bảng. Với danh sách nhiều "
+            "mục, xử lý dứt điểm từng mục một (mở mục → đối chiếu → duyệt/từ chối & lưu → ghi vào "
+            "visual_notes.progress → sang mục tiếp theo), không xem lướt hết toàn bộ danh sách trước rồi mới quay lại làm. "
+            "Không cuộn lặp lại hay mở lại tab quy chế sau khi đã ghi vào visual_notes.policy. "
+            "Viết suy luận ngắn gọn 1–2 câu trước khi gọi công cụ để giữ ngữ cảnh gọn. "
+            "Khi ghi tệp JSON đầu ra bằng file_write_output, chỉ dùng đúng các khóa và kiểu dữ liệu đề yêu cầu, "
+            "không thêm khóa ghi chú phụ."
         )
     elif x11_gui:
         system_prompt = (
@@ -384,8 +392,13 @@ async def run_session(*, instruction: str, model: VNPTModelClient,
             "trong ô nhập, bấm vào ô rồi dùng chuỗi phím Home, Shift+End, BackSpace trước khi gõ giá trị mới "
             "(vì một số ứng dụng X11 không dùng Ctrl+a để chọn toàn bộ). "
             "Sau mọi thao tác lưu/gửi/duyệt/từ chối, luôn xem ảnh trả về và xác nhận nếu có hộp thoại/trang xác nhận. "
-            "Khi cuộn tài liệu ngắn, dùng delta vừa phải (-3 đến -5). Trước khi đổi trang hoặc mục, ghi quy chế "
-            "vào visual_notes.policy và bằng chứng từng mục vào visual_notes.progress. Viết suy luận ngắn gọn "
+            "Khi cuộn tài liệu ngắn, chỉ dùng delta=-1 hoặc -2. Với danh sách nhiều mục, xử lý dứt điểm từng mục "
+            "một (chọn mục → kiểm tra → duyệt/từ chối & lưu → ghi kết quả vào visual_notes.progress → chuyển mục "
+            "tiếp theo); không bấm xem qua lại hết toàn bộ danh sách trước rồi mới bắt đầu xử lý. Trước khi đổi "
+            "trang hoặc mục, ghi quy chế vào visual_notes.policy và bằng chứng từng mục vào visual_notes.progress. "
+            "Đọc quy chế/PDF tối đa 1 lượt rồi ghi đầy đủ vào visual_notes.policy; không đọc lại PDF sau khi đã ghi. "
+            "Khi ghi tệp JSON đầu ra bằng file_write_output, chỉ dùng đúng các khóa và kiểu dữ liệu đề yêu cầu, "
+            "không thêm khóa ghi chú phụ. Viết suy luận ngắn gọn "
             "1–2 câu trước khi gọi công cụ để giữ ngữ cảnh gọn. Khi ở chế độ phục hồi X11, có thể dùng "
             "desktop_zoom_region hoặc phím Tab, Shift+Tab, Next/PageDown, Prior/PageUp, mũi tên và cuộn."
         )
@@ -442,11 +455,10 @@ async def run_session(*, instruction: str, model: VNPTModelClient,
     x11_invalid_recovery_calls = 0
     gui_recovery_required = False
     gui_recovery_turns = 0
+    length_retries = 0
     workbook_validation_failed = False
     workbook_repair = "Chưa mở được workbook đầu ra hoặc danh sách sheet không khớp với nguồn. Kiểm tra và lưu lại theo đề."
     history_limit = min(settings.max_history_chars, 18000) if workbook_edit else settings.max_history_chars
-    if x11_gui or screen_only:
-        history_limit = min(history_limit, 36000)
     try:
         local_transform = None
         if local_workflow:
@@ -509,17 +521,24 @@ async def run_session(*, instruction: str, model: VNPTModelClient,
             remaining = ctx.remaining_seconds()
             if remaining <= 0:
                 raise BudgetExceeded("Task deadline reached")
+            used_tokens = int((getattr(trajectory, "usage", None) or {}).get("total_tokens", 0) or 0)
+            tokens_left = settings.max_task_tokens - used_tokens
+            if tokens_left <= 0:
+                trajectory.finish("token_limit", steps=step, total_tokens=used_tokens)
+                return "token_limit"
             messages = compact_history(messages, history_limit)
             request_messages = messages
             steps_left = settings.max_steps - step
+            low_tokens = tokens_left <= int(settings.max_task_tokens * 0.15)
             if visual_notes:
                 request_messages = [*request_messages, {"role": "user", "content": (
                     "Ghi chú của agent từ các ảnh đã xem: " + _json(visual_notes)
                 )}]
-            if step and (steps_left <= 3 or remaining <= 45):
+            if step and (steps_left <= 3 or remaining <= 90 or low_tokens):
                 request_messages = [*request_messages, {"role": "user", "content": (
-                    f"Thông báo runtime: còn tối đa {steps_left} lượt và {int(remaining)} giây. "
+                    f"Thông báo runtime: còn tối đa {steps_left} lượt, {int(remaining)} giây và khoảng {tokens_left} token. "
                     "Ưu tiên ghi và kiểm tra đầu ra theo đề bằng dữ liệu đã xác minh. "
+                    "Tệp JSON đầu ra chỉ ghi đúng các khóa theo đặc tả đề, không thêm khóa phụ. "
                     "Báo phần còn thiếu nếu chưa thể hoàn thành."
                 )}]
             async with asyncio.timeout(remaining):
@@ -541,6 +560,13 @@ async def run_session(*, instruction: str, model: VNPTModelClient,
                                       note="X11 recovery still requires a visible navigation change")
                     return "incomplete"
                 if completion.finish_reason == "length":
+                    if (x11_gui or screen_only) and step > 0 and length_retries < 2:
+                        length_retries += 1
+                        messages.append({
+                            "role": "user",
+                            "content": "Phản hồi vừa rồi bị cắt do vượt giới hạn độ dài. Hãy suy luận ngắn gọn 1 câu và gọi ngay 1 công cụ cần thiết.",
+                        })
+                        continue
                     raise ModelProtocolError("Model reply was truncated; not task completion")
                 if sales_report:
                     raise ModelProtocolError("Sales report stopped without writing the required output")
@@ -556,6 +582,12 @@ async def run_session(*, instruction: str, model: VNPTModelClient,
                 trajectory.finish("completed", steps=step + 1,
                                   note="Model stopped; task correctness is determined by grader")
                 return "completed"
+            length_retries = 0
+            if (x11_gui or screen_only) and len(calls) > 1 and any(
+                (c.get("function") or {}).get("name", "").startswith("desktop_") for c in calls
+            ):
+                calls = calls[:1]
+                assistant["tool_calls"] = calls
             ids = [call.get("id") for call in calls]
             if not all(isinstance(i, str) and i for i in ids) or len(ids) != len(set(ids)):
                 raise ModelProtocolError("Invalid or duplicated tool call IDs")

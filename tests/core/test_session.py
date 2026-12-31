@@ -179,6 +179,17 @@ async def test_last_turn_reminder_preserves_task_and_tool_result(model_factory, 
     assert "1 lượt" in messages[-1]["content"]
 
 
+async def test_task_token_limit_reminds_then_stops_cleanly(model_factory, environment, tmp_path):
+    parts = model_factory([
+        reply(calls=[tool_call(call_id="c1")], finish="tool_calls"),
+        reply(calls=[tool_call(call_id="c2")], finish="tool_calls"),
+    ], settings=AgentSettings(max_task_tokens=17))
+    status, trace, requests = await execute(parts, environment, tmp_path, instruction="Write a report")
+    assert status == trace["status"] == "token_limit"
+    assert trace["steps"] == 2 and trace["total_tokens"] == 30
+    assert "2 token" in requests[1]["messages"][-1]["content"]
+
+
 async def test_x11_pdf_evidence_is_carried_in_bounded_visual_notes():
     class LocalModel:
         def __init__(self):
@@ -680,6 +691,116 @@ async def test_screen_only_repeated_click_restricts_to_keyboard_and_zoom_then_cl
     step3_act = next(s["function"]["parameters"] for s in model.schemas[2]
                      if s["function"]["name"] == "desktop_perform_action")
     assert "action" not in step3_act.get("properties", {})
+
+
+async def test_x11_retains_base_zoom_and_pdf_text_together():
+    base_img = ImageInput("image/png", "base-bytes", 1280, 800)
+    zoom_img = ImageInput("image/png", "zoom-bytes", 400, 300)
+
+    class LocalModel:
+        def __init__(self):
+            self.requests = []
+
+        async def complete(self, messages, tools, force_tool=False):
+            self.requests.append(messages)
+            step = len(self.requests)
+            if step == 1:
+                call = tool_call("doc_read_pdf", '{}', call_id="c1")
+            elif step == 2:
+                call = tool_call("desktop_capture_screen", '{"backend":"x11"}', call_id="c2")
+            elif step == 3:
+                call = tool_call("desktop_zoom_region", '{"backend":"x11","x1":0,"y1":0,"x2":300,"y2":300}', call_id="c3")
+            else:
+                return SimpleNamespace(message={"role": "assistant", "content": "done"}, finish_reason="stop")
+            return SimpleNamespace(message={"role": "assistant", "tool_calls": [call]}, finish_reason="tool_calls")
+
+    class LocalContext:
+        def remaining_seconds(self):
+            return 100
+
+    class LocalTrajectory:
+        def record(self, *args, **kwargs):
+            pass
+
+        def finish(self, *args, **kwargs):
+            pass
+
+    async def read_pdf(args):
+        return ToolResult(True, {"text": "POLICY " + "x" * 3500, "unread_count": 0})
+
+    async def capture(args):
+        return ToolResult(True, {"width": 1280, "height": 800}, images=[base_img])
+
+    async def zoom(args):
+        return ToolResult(True, {"crop": [0, 0, 300, 300]}, images=[zoom_img])
+
+    registry = ToolRegistry([
+        ToolSpec("doc_read_pdf", "pdf", {"type": "object"}, read_pdf),
+        ToolSpec("desktop_capture_screen", "cap", {"type": "object"}, capture),
+        ToolSpec("desktop_zoom_region", "zoom", {"type": "object"}, zoom),
+    ])
+    model = LocalModel()
+    status = await run_session(instruction="X11 task", model=model, ctx=LocalContext(), registry=registry,
+                               trajectory=LocalTrajectory(), settings=AgentSettings(), x11_gui=True)
+    assert status == "completed"
+    labels = [m["content"][0]["text"] for m in model.requests[3]
+              if isinstance(m.get("content"), list) and m["content"]]
+    assert "Latest desktop observation:" in labels and "Latest zoomed region:" in labels
+    assert any("POLICY " in str(m.get("content")) for m in model.requests[3])
+
+
+async def test_desktop_length_truncation_retries_and_trims_parallel_desktop_calls():
+    base_img = ImageInput("image/png", "img", 1280, 720)
+    calls_made = []
+
+    class LocalModel:
+        def __init__(self):
+            self.requests = []
+
+        async def complete(self, messages, tools, force_tool=False):
+            self.requests.append(messages)
+            step = len(self.requests)
+            if step == 1:
+                return SimpleNamespace(message={"role": "assistant", "tool_calls": [
+                    tool_call("desktop_capture_screen", '{"backend":"gui_http"}', call_id="c1"),
+                    tool_call("desktop_perform_action", '{"backend":"gui_http","action":{"type":"click","x":1,"y":1}}', call_id="c2"),
+                ]}, finish_reason="tool_calls")
+            if step == 2:
+                return SimpleNamespace(message={"role": "assistant", "content": ""}, finish_reason="length")
+            return SimpleNamespace(message={"role": "assistant", "content": "done"}, finish_reason="stop")
+
+    class LocalContext:
+        def remaining_seconds(self):
+            return 100
+
+    class LocalTrajectory:
+        def record(self, *args, **kwargs):
+            pass
+
+        def finish(self, *args, **kwargs):
+            pass
+
+    async def capture(args):
+        calls_made.append("capture")
+        return ToolResult(True, {"width": 1280, "height": 720}, images=[base_img])
+
+    async def perform(args):
+        calls_made.append("perform")
+        return ToolResult(True, {"action_applied": True, "screen_changed": True}, images=[base_img])
+
+    registry = ToolRegistry([
+        ToolSpec("desktop_capture_screen", "cap", {"type": "object"}, capture),
+        ToolSpec("desktop_perform_action", "act", {"type": "object"}, perform),
+    ])
+    model = LocalModel()
+    status = await run_session(instruction="http://gui.local:8000", model=model, ctx=LocalContext(),
+                               registry=registry, trajectory=LocalTrajectory(),
+                               settings=AgentSettings(), screen_only=True)
+    assert status == "completed"
+    # Second parallel desktop call was trimmed cleanly
+    assert calls_made == ["capture"]
+    # Truncation nudge was appended before step 3
+    assert "bị cắt do vượt giới hạn độ dài" in str(model.requests[2][-1]["content"])
 
 
 @pytest.mark.parametrize("table_size", [30, 10000])
